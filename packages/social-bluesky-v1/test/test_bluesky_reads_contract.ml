@@ -521,3 +521,40 @@ let () =
   test_account_wrappers ();
   test_existing_names_unchanged ();
   Printf.printf "\n✓ Bluesky typed read contract tests passed\n"
+
+(* AppView lexicon-shaped fixtures, synthetic CDN URLs:
+   https://github.com/bluesky-social/atproto/tree/main/packages/api/lexicons/app/bsky/embed
+   images#view, video#view and recordWithMedia#view. *)
+let () =
+  let module M = Social_reply_media in
+  let base = Yojson.Basic.from_string reply_post in
+  let parse embed =
+    let json = match base with
+      | `Assoc fields -> `Assoc (("embed", embed) :: fields)
+      | _ -> assert false in
+    match Social_bluesky_v1.Views.post_view_of_json json with
+    | Ok post -> post | Error e -> failwith e in
+  assert ((parse `Null).media = []);
+  let images = Yojson.Basic.from_string
+    {|{"$type":"app.bsky.embed.images#view","images":[{"fullsize":"https://cdn.example/full.jpg","thumb":"https://cdn.example/thumb.jpg","alt":"A cat","aspectRatio":{"width":4,"height":3}}]}|} in
+  let check_image post = match post.Social_bluesky_v1.Views.media with
+    | [m] ->
+        assert (m.kind = M.Image && m.display_url = "https://cdn.example/full.jpg");
+        assert (m.full_size_url = Some m.display_url && m.alt_text = Some "A cat");
+        assert (m.width = Some 4 && m.height = Some 3)
+    | _ -> assert false in
+  check_image (parse images);
+  check_image (parse (`Assoc ["$type", `String "app.bsky.embed.recordWithMedia#view";
+    "record", `Assoc []; "media", images]));
+  let video = Yojson.Basic.from_string
+    {|{"$type":"app.bsky.embed.video#view","cid":"bafyvideo","playlist":"https://cdn.example/video.m3u8","thumbnail":"https://cdn.example/video.jpg","alt":"A moving cat","aspectRatio":{"width":16,"height":9}}|} in
+  List.iter (fun embed -> match (parse embed).media with
+    | [m] -> assert (m.kind = M.Video && m.display_url = "https://cdn.example/video.jpg");
+        assert (m.full_size_url = None && m.alt_text = Some "A moving cat")
+    | _ -> assert false)
+    [video; `Assoc ["$type", `String "app.bsky.embed.recordWithMedia#view"; "media", video]];
+  List.iter (fun body -> assert ((parse (Yojson.Basic.from_string body)).media = []))
+    [{|{"$type":"app.bsky.embed.video#view","playlist":"https://cdn.example/video.m3u8"}|};
+     {|{"$type":"app.bsky.embed.external#view","external":{"thumb":"https://cdn.example/card.jpg"}}|};
+     {|{"$type":"app.bsky.embed.record#view","record":{}}|};
+     {|{"$type":"future"}|}]

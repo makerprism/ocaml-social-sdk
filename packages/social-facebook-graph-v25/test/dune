@@ -15,3 +15,8 @@
  (libraries
   social-facebook-graph-v25
   social-core))
+
+(test
+ (name test_reply_media)
+ (modules test_reply_media)
+ (libraries social-facebook-graph-v25 social-core yojson str))

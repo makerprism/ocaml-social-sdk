@@ -1,4 +1,6 @@
 # Unreleased
+
+- Add `Views.post_view.media` (`Social_reply_media.t list`, empty when absent) for reply attachments. Literal record constructors must add `media = []`; existing readers and method signatures are unchanged. Thread/reply and feed post views normalize images, video thumbnails and the media side of `recordWithMedia#view`. Quoted records and external cards are not commenter attachments. Images use `fullsize` (falling back to `thumb`); videos use `thumbnail`, never the streaming playlist. Width/height are the API’s `aspectRatio` components, not guaranteed pixel dimensions. Video views have no full-size file URL.
 - `CONFIG` inherits the social-core change: `encrypt` / `decrypt` are no longer required members (no SDK operation called them). Configurations that still define them keep compiling.
 
 

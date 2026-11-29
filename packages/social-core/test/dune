@@ -82,3 +82,8 @@
  (name test_social_http_retry)
  (modules test_social_http_retry)
  (libraries social-core))
+
+(test
+ (name test_reply_media)
+ (modules test_reply_media)
+ (libraries social-core))

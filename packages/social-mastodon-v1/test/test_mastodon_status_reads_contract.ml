@@ -678,3 +678,31 @@ let () =
   test_account_wrappers ();
   test_existing_readers_unchanged ();
   Printf.printf "\n✓ Status read contract tests passed\n"
+
+(* MediaAttachment example shape from
+   https://docs.joinmastodon.org/entities/MediaAttachment/ (synthetic URLs).
+   Exercise the same status parser used for context descendants. *)
+let () =
+  let module M = Social_reply_media in
+  let base = Yojson.Basic.from_string
+    (status_json ~id:"123" ~account:alice ~content:"<p>Reply</p>" ()) in
+  let with_media media = match base with
+    | `Assoc fields -> `Assoc (("media_attachments", media) :: List.remove_assoc "media_attachments" fields)
+    | _ -> assert false in
+  let parse json = match E.status_of_json json with Ok s -> s | Error e -> failwith e in
+  assert ((parse base).media = []);
+  assert ((parse (with_media `Null)).media = []);
+  List.iter (fun (typ,kind) ->
+    let attachment = Yojson.Basic.from_string (Printf.sprintf
+      {|{"id":"22345792","type":"%s","url":"https://cdn.example/original","preview_url":"https://cdn.example/preview","description":"test media description","meta":{"original":{"width":640,"height":480}}}|} typ) in
+    let status = parse (with_media (`List [attachment])) in
+    match status.media with
+    | [m] ->
+        assert (m.kind = kind && m.width = Some 640 && m.height = Some 480);
+        assert (m.alt_text = Some "test media description");
+        assert (m.full_size_url = Some "https://cdn.example/original");
+        assert (m.display_url = if kind = M.Image then "https://cdn.example/original" else "https://cdn.example/preview")
+    | _ -> assert false)
+    ["image",M.Image; "video",M.Video; "gifv",M.Animated; "audio",M.Other; "unknown",M.Other];
+  let pending = Yojson.Basic.from_string {|[{"type":"video","url":"https://cdn.example/video.mp4","preview_url":null,"description":null,"meta":null}]|} in
+  assert ((parse (with_media pending)).media = [])

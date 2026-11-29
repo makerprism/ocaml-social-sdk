@@ -274,3 +274,23 @@ Reddit token-only reads: `GET /subreddits/mine/moderator` (limit/after Listing),
 Token-based post listings: Instagram standalone v25 `GET /{ig-user-id}/media` and Threads `GET /{threads-user-id}/threads` accept selected fields and shared Meta cursor/URL positions. Typed items retain raw JSON. Threads cursor-only pages synthesize a next URL until an empty page; Instagram follows returned next URLs.
 
 Threads enabled auto-refresh uses `OAuth.Make.refresh_token_typed` on the same `GET /refresh_access_token?grant_type=th_refresh_token&access_token=...` contract. `test_get_me_auto_refresh_preserves_failures` covers transport, HTTP 429 with Retry-After, 503, invalid-token and expired-token errors without a subsequent profile request. The legacy string-error refresh helper is unchanged.
+
+## Reply attachment read contracts
+
+| Platform | Request changes | Returned normalized field | Coverage |
+| --- | --- | --- | --- |
+| Threads | Reply/conversation/pending reply fields add `children{media_type,media_url,thumbnail_url,alt_text}` and `gif_url` | `thread_post.media`: image, video preview, GIF, carousel children or album fallback | `test_reply_media`, existing reply request contracts |
+| Facebook v25 | Comments fields add single `attachment{type,media{image{src,width,height}},url}` | `Comments.comment.media`: photo, video preview, sticker/animated share, share image | `test_reply_media`, existing comment request contracts |
+| Mastodon | No request changes | `Entities.status.media` from `media_attachments`, including context descendants | `test_mastodon_status_reads_contract` |
+| Bluesky | No request changes | `Views.post_view.media` from AppView image/video/recordWithMedia embeds | `test_bluesky_reads_contract` |
+| Instagram | No changes: documented `media` identifies the commented-on post, not an attachment | Unchanged | Existing comment contracts |
+
+Sources checked 2026-11-29: [Threads replies](https://developers.facebook.com/documentation/threads/retrieve-and-manage-replies/replies-and-conversations),
+[Threads child media fields](https://developers.facebook.com/documentation/threads/retrieve-and-discover-posts/retrieve-posts),
+[Facebook Comment](https://developers.facebook.com/docs/graph-api/reference/comment/),
+[Instagram Comment](https://developers.facebook.com/documentation/instagram-platform/instagram-graph-api/reference/ig-comment),
+[Mastodon MediaAttachment](https://docs.joinmastodon.org/entities/MediaAttachment/),
+[Bluesky embed lexicons](https://github.com/bluesky-social/atproto/tree/main/packages/api/lexicons/app/bsky/embed).
+Fixtures adapt documentation examples/schemas with synthetic URLs; no live credentials
+or API calls are needed. Items without display URLs are omitted. Top-level Threads
+reply `alt_text` is not documented in the edge field list and is not requested.

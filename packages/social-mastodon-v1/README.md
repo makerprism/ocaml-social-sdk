@@ -458,3 +458,17 @@ unchanged and uses the local target status ID on the posting instance.
 Visibility defaults to `Public`; pass a stable idempotency key for retries
 (or omit it to generate a fresh UUID). The existing `reply_to_status` keeps
 its automatic mention behavior.
+
+## Reply media
+
+`Entities.status.media` exposes attached media.
+
+The `media` field contains `Social_reply_media.t list`. Each item has
+`kind : Image | Video | Animated | Other`, `display_url : string`,
+and optional `full_size_url`, `alt_text`, `width`, and `height`.
+Absent attachments produce `[]`; items without a usable display URL are
+omitted. Existing fields and read signatures are unchanged. OCaml does not
+support record-field defaults: callers constructing these records literally
+must add `media = []`; callers reading records need no changes.
+
+Status reads (including context ancestors/descendants, notifications and reblogs) normalize `media_attachments`: image → `Image`, video → `Video`, gifv → `Animated`, audio/unknown → `Other`. Images prefer `url`; other items use `preview_url`. Original URLs, descriptions and `meta.original` dimensions are preserved when supplied. An `Other` preview is provider-defined and is not guaranteed to be an image (audio previews may be audio).

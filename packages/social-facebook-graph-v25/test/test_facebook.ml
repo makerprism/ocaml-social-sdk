@@ -3650,7 +3650,7 @@ let stream_comments_body ~next =
   Printf.sprintf
     {|{"data":[
       {"id":"122105_9001","message":"When does the event start?","created_time":"2026-11-16T09:12:44+0000","from":{"id":"7034918273","name":"Alice Example"},"permalink_url":"https://www.facebook.com/122105/posts/122105?comment_id=9001"},
-      {"id":"122105_9002","message":"At 7pm!","created_time":"2026-11-16T09:20:01+0000","from":{"id":"104857","name":"Example Page"},"permalink_url":"https://www.facebook.com/122105/posts/122105?comment_id=9002&reply_comment_id=9002","parent":{"id":"122105_9001"}},
+      {"id":"122105_9002","message":"At 7pm!","created_time":"2026-11-16T09:20:01+0000","from":{"id":"104857","name":"Example Page"},"permalink_url":"https://www.facebook.com/122105/posts/122105?comment_id=9002&reply_comment_id=9002","parent":{"id":"122105_9001"},"attachment":{"type":"sticker","media":{"image":{"src":"https://cdn.example/sticker.png","width":128,"height":128}}}},
       {"id":"122105_9003","created_time":"2026-11-16T10:01:00+0000","permalink_url":"https://www.facebook.com/122105/posts/122105?comment_id=9003"}],
      "paging":{"cursors":{"before":"WTI5dGJXVnU","after":"WTI5dGJXVnV"}%s}}|}
     (match next with
@@ -3675,6 +3675,11 @@ let test_get_comments_page_stream () =
                assert (top.from = Some { Comments.author_id = "7034918273"; author_name = Some "Alice Example" });
                assert (top.parent_id = None);
                assert (reply.parent_id = Some "122105_9001");
+               assert (top.media = []);
+               (match reply.media with
+                | [m] -> assert (m.kind = Social_reply_media.Animated
+                    && m.display_url = "https://cdn.example/sticker.png")
+                | _ -> assert false);
                assert (anonymous.from = None);
                assert (anonymous.message = None);
                assert (anonymous.permalink_url <> None)

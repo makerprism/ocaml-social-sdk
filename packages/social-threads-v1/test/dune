@@ -1,5 +1,6 @@
 (test
  (name test_threads)
+ (modules test_threads)
  (libraries
   social-threads-v1
   social-core
@@ -7,3 +8,8 @@
   uri
   ptime
   ptime.clock.os))
+
+(test
+ (name test_reply_media)
+ (modules test_reply_media)
+ (libraries social-threads-v1 social-core yojson str))

@@ -48,6 +48,7 @@ type author = {
 }
 
 type comment = {
+  media : Social_reply_media.t list; (** Empty when no displayable attachment is returned. *)
   id : string;
   message : string option;  (** [None] for an attachment-only comment *)
   created_time : string option;  (** ISO 8601, e.g. ["2026-11-16T09:12:44+0000"] *)
@@ -59,8 +60,8 @@ type comment = {
 }
 
 val fields : string
-(** ["id,message,created_time,from{id,name},permalink_url,parent{id}"], the
-    field list {!parse_comment} reads. *)
+(** Includes [attachment{type,media{image{src,width,height}},url}].
+    The field list {!parse_comment} reads. *)
 
 val parse_comment : Yojson.Basic.t -> comment
 (** Raises [Failure] when the item has no string [id]; every other field is

@@ -1,4 +1,6 @@
 # Unreleased
+
+- Add `Entities.status.media` (`Social_reply_media.t list`, empty when absent) for reply attachments. Literal record constructors must add `media = []`; existing readers and method signatures are unchanged. Status reads (including context ancestors/descendants, notifications and reblogs) normalize `media_attachments`: image → `Image`, video → `Video`, gifv → `Animated`, audio/unknown → `Other`. Images prefer `url`; other items use `preview_url`. Original URLs, descriptions and `meta.original` dimensions are preserved when supplied. An `Other` preview is provider-defined and is not guaranteed to be an image (audio previews may be audio).
 - `CONFIG` inherits the social-core change: `encrypt` / `decrypt` are no longer required members (no SDK operation called them). Configurations that still define them keep compiling.
 
 

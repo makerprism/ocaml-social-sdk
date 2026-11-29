@@ -226,6 +226,7 @@ type status_visibility = Visibility of visibility | Other_visibility of string
 type mention = { id : string; username : string; acct : string; url : string }
 
 type status = {
+  media : Social_reply_media.t list; (** Empty when no displayable attachment is returned. *)
   id : string;
   uri : string;
   url : string option;
@@ -257,6 +258,30 @@ let status_visibility_of_string value =
   match visibility_of_string value with
   | Some visibility -> Visibility visibility
   | None -> Other_visibility value
+
+let parse_media json =
+  let module J = Social_json_reader in
+  let parse attachment =
+    let string key = J.nonempty_string_opt (J.member key attachment) in
+    let kind = match string "type" with
+      | Some "image" -> Social_reply_media.Image
+      | Some "video" -> Video
+      | Some "gifv" -> Animated
+      | _ -> Other
+    in
+    let original = J.path ["meta"; "original"] attachment in
+    let display_url = match kind, string "url" with
+      | Social_reply_media.Image, (Some _ as url) -> url
+      | _ -> string "preview_url"
+    in
+    Social_reply_media.make ~kind ~display_url ?full_size_url:(string "url")
+      ?alt_text:(J.string_opt (J.member "description" attachment))
+      ?width:(J.int_opt (J.member "width" original))
+      ?height:(J.int_opt (J.member "height" original)) ()
+  in
+  match J.member "media_attachments" json with
+  | `List items -> List.filter_map parse items
+  | _ -> []
 
 let rec status_of_json json =
   let* id = string_req "id" json in
@@ -294,6 +319,7 @@ and status_fields_of_json ~id json =
       content;
       spoiler_text;
       sensitive;
+      media = parse_media json;
       visibility = status_visibility_of_string visibility;
       language;
       in_reply_to_id;

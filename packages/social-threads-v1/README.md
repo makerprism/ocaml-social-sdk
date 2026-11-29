@@ -85,3 +85,17 @@ Additional scopes you may need in your app setup (depending on features):
 - Preflight media validation is extension-based and should be hardened with metadata checks.
 - Publish calls do not auto-retry by default to avoid duplicate posts; use idempotency keys when you add external retries.
 - Asynchronous container status polling is not implemented; publish flow is synchronous create->publish.
+
+## Reply media
+
+`thread_post.media` exposes attached media.
+
+The `media` field contains `Social_reply_media.t list`. Each item has
+`kind : Image | Video | Animated | Other`, `display_url : string`,
+and optional `full_size_url`, `alt_text`, `width`, and `height`.
+Absent attachments produce `[]`; items without a usable display URL are
+omitted. Existing fields and read signatures are unchanged. OCaml does not
+support record-field defaults: callers constructing these records literally
+must add `media = []`; callers reading records need no changes.
+
+Images, video thumbnails, GIFs and carousel children are normalized. Replies request `children{media_type,media_url,thumbnail_url,alt_text}` and `gif_url`. If children are absent or undisplayable, the album media URL/thumbnail is used as `Other`. The [reply field list](https://developers.facebook.com/documentation/threads/retrieve-and-manage-replies/replies-and-conversations) does not document top-level `alt_text`, so it is parsed if returned but not requested there; child media supports it. Dimensions are unavailable.

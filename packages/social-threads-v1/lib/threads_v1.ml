@@ -670,6 +670,7 @@ let string_of_reply_approval_status = function
     posts. [owner_id] is only returned for top-level posts you own, never on
     replies. *)
 type thread_post = {
+  media : Social_reply_media.t list; (** Empty when no displayable attachment is returned. *)
   id : string;
   text : string option;
   timestamp : string option;
@@ -851,14 +852,42 @@ let post_fields =
     https://developers.facebook.com/docs/threads/retrieve-and-manage-replies/replies-and-conversations.
     [owner] is left out: Meta only returns it on top-level posts you own. *)
 let reply_fields =
-  "id,text,username,permalink,timestamp,media_type,media_url,thumbnail_url,shortcode,is_quote_post,has_replies,reply_audience,root_post,replied_to,is_reply,is_reply_owned_by_me,hide_status"
+  "id,text,username,permalink,timestamp,media_type,media_url,thumbnail_url,shortcode,is_quote_post,has_replies,reply_audience,root_post,replied_to,is_reply,is_reply_owned_by_me,hide_status,children{media_type,media_url,thumbnail_url,alt_text},gif_url"
 
 (** [reply_fields] plus [reply_approval_status], for the [pending_replies] edge. *)
 let pending_reply_fields = reply_fields ^ ",reply_approval_status"
 
+let parse_thread_media_item json =
+  let module J = Social_json_reader in
+  let string key = J.nonempty_string_opt (J.member key json) in
+  let kind = match string "media_type" with
+    | Some "IMAGE" -> Social_reply_media.Image
+    | Some "VIDEO" -> Video
+    | _ -> Other
+  in
+  let display_url = match kind with
+    | Social_reply_media.Image -> (match string "media_url" with Some _ as u -> u | None -> string "thumbnail_url")
+    | _ -> (match string "thumbnail_url" with Some _ as u -> u | None ->
+        if string "media_type" = Some "CAROUSEL_ALBUM" then string "media_url" else None)
+  in
+  match string "media_type" with
+  | Some "TEXT_POST" | Some "REPOST_FACADE" -> []
+  | _ -> Option.to_list (Social_reply_media.make ~kind ~display_url
+      ?full_size_url:(string "media_url") ?alt_text:(string "alt_text") ())
+
+let parse_thread_media json =
+  let module J = Social_json_reader in
+  let children = J.data_list (J.member "children" json) in
+  let media = List.concat_map parse_thread_media_item children in
+  let media = if media = [] then parse_thread_media_item json else media in
+  let gif = Social_reply_media.make ~kind:Social_reply_media.Animated
+      ~display_url:(J.nonempty_string_opt (J.member "gif_url" json)) () in
+  media @ Option.to_list gif
+
 let parse_thread_post json =
   let open Yojson.Basic.Util in
   {
+    media = parse_thread_media json;
     id = json |> member "id" |> to_string;
     text =
       (try Some (json |> member "text" |> to_string)

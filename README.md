@@ -321,3 +321,16 @@ configuration and the envelope describes the last attempt. Diagnostics are
 redacted (whole retained text when it carries a secret) and never logged by
 these APIs. HTTP-date Retry-After values are not interpreted.
 The legacy APIs remain supported with their original error contracts.
+
+### Attached media on replies
+
+Threads `thread_post.media`, Facebook `Comments.comment.media`,
+Mastodon `Entities.status.media`, and Bluesky `Views.post_view.media`
+expose `Social_reply_media.t list` (default `[]` when absent).
+Items provide a closed `Image | Video | Animated | Other` kind, display URL,
+optional original/full-size URL, alt text and dimensions. Bluesky dimensions
+are aspect-ratio components. See each package README for provider limitations.
+Literal record constructors need `media = []`; existing field readers are unchanged.
+
+Instagram Comment APIs expose no commenter attachment field: `media` refers
+to the parent post, so Instagram comment types remain unchanged.

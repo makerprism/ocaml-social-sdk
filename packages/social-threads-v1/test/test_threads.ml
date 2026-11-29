@@ -4671,6 +4671,10 @@ let documented_reply_body =
    \"paging\":{\"cursors\":{\"before\":\"b\",\"after\":\"a\"}}}"
 
 let assert_reply_fields_requested url =
+  let requested = Option.value ~default:"" (Uri.get_query_param (Uri.of_string url) "fields") in
+  assert (try ignore (Str.search_forward
+    (Str.regexp_string "children{media_type,media_url,thumbnail_url,alt_text}") requested 0);
+    true with Not_found -> false);
   let fields = field_set url in
   List.iter
     (fun field ->
@@ -5216,7 +5220,7 @@ let test_debug_token_info () =
 let conversation_page_body ~next =
   Printf.sprintf
     {|{"data":[
-      {"id":"18050206876707110","text":"Thanks!","username":"bob","permalink":"https://www.threads.com/@bob/post/C9xYz","timestamp":"2026-11-16T10:05:00+0000","media_type":"TEXT_POST","shortcode":"C9xYz","is_quote_post":false,"has_replies":false,"root_post":{"id":"18040000000000001"},"replied_to":{"id":"18049999999999999"},"is_reply":true,"is_reply_owned_by_me":false,"hide_status":"NOT_HUSHED"},
+      {"id":"18050206876707110","text":"Thanks!","username":"bob","permalink":"https://www.threads.com/@bob/post/C9xYz","timestamp":"2026-11-16T10:05:00+0000","media_type":"IMAGE","media_url":"https://cdn.example/reply.jpg","shortcode":"C9xYz","is_quote_post":false,"has_replies":false,"root_post":{"id":"18040000000000001"},"replied_to":{"id":"18049999999999999"},"is_reply":true,"is_reply_owned_by_me":false,"hide_status":"NOT_HUSHED"},
       {"id":"18049999999999999","text":"Great post","username":"alice","permalink":"https://www.threads.com/@alice/post/C9xYa","timestamp":"2026-11-16T09:00:00+0000","media_type":"TEXT_POST","shortcode":"C9xYa","is_quote_post":false,"has_replies":true,"root_post":{"id":"18040000000000001"},"replied_to":{"id":"18040000000000001"},"is_reply":true,"is_reply_owned_by_me":false,"hide_status":"HIDDEN"}],
      "paging":{"cursors":{"before":"QVFIUkJ","after":"QVFIUkF"}%s}}|}
     (match next with
@@ -5240,6 +5244,11 @@ let test_get_conversation_page_with_token () =
                assert (nested.replied_to_id = Some "18049999999999999");
                assert (nested.root_post_id = Some "18040000000000001");
                assert (nested.username = Some "bob");
+               assert (top.media = []);
+               (match nested.media with
+                | [m] -> assert (m.kind = Social_reply_media.Image
+                    && m.display_url = "https://cdn.example/reply.jpg")
+                | _ -> assert false);
                assert (not nested.has_replies);
                assert top.has_replies;
                assert (top.hide_status = Some Social_threads_v1.Hidden)

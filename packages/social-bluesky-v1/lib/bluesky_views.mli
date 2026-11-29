@@ -50,6 +50,7 @@ type profile_basic = {
 
 (** [app.bsky.feed.defs#postView]. *)
 type post_view = {
+  media : Social_reply_media.t list; (** Empty when no displayable attachment is returned. *)
   uri : string;
   cid : string;
   author : profile_basic;

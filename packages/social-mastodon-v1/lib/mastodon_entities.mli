@@ -122,6 +122,7 @@ type mention = {
 }
 
 type status = {
+  media : Social_reply_media.t list; (** Empty when no displayable attachment is returned. *)
   id : string;  (** Database id on the instance that answered *)
   uri : string;  (** ActivityPub id, used for federation *)
   url : string option;  (** HTML page *)

@@ -114,6 +114,7 @@ let profile_field name json =
   profile_basic_of_json profile |> prefix_error name
 
 type post_view = {
+  media : Social_reply_media.t list; (** Empty when no displayable attachment is returned. *)
   uri : string;
   cid : string;
   author : profile_basic;
@@ -127,6 +128,30 @@ type post_view = {
   like_count : int option;
   quote_count : int option;
 }
+
+let rec media_of_embed json =
+  let module J = Social_json_reader in
+  let item kind display_key full_key json =
+    let string key = J.nonempty_string_opt (J.member key json) in
+    let ratio = J.member "aspectRatio" json in
+    Social_reply_media.make ~kind ~display_url:(string display_key)
+      ?full_size_url:(Option.bind full_key string)
+      ?alt_text:(J.string_opt (J.member "alt" json))
+      ?width:(J.int_opt (J.member "width" ratio))
+      ?height:(J.int_opt (J.member "height" ratio)) ()
+  in
+  match J.string_opt (J.member "$type" json) with
+  | Some "app.bsky.embed.images#view" ->
+      (match J.member "images" json with
+       | `List images -> List.filter_map (fun image ->
+           let key = match J.nonempty_string_opt (J.member "fullsize" image) with
+             | Some _ -> "fullsize" | None -> "thumb" in
+           item Social_reply_media.Image key (Some "fullsize") image) images
+       | _ -> [])
+  | Some "app.bsky.embed.video#view" ->
+      Option.to_list (item Social_reply_media.Video "thumbnail" None json)
+  | Some "app.bsky.embed.recordWithMedia#view" -> media_of_embed (J.member "media" json)
+  | _ -> []
 
 let post_view_fields_of_json ~uri json =
   let* cid = string_req "cid" json in
@@ -147,6 +172,7 @@ let post_view_fields_of_json ~uri json =
       record;
       text;
       created_at;
+      media = media_of_embed (Social_json_reader.member "embed" json);
       reply = post_record_reply record;
       indexed_at;
       reply_count;

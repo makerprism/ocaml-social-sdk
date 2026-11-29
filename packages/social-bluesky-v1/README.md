@@ -557,3 +557,17 @@ dune test
 ## License
 
 MIT
+
+## Reply media
+
+`Views.post_view.media` exposes attached media.
+
+The `media` field contains `Social_reply_media.t list`. Each item has
+`kind : Image | Video | Animated | Other`, `display_url : string`,
+and optional `full_size_url`, `alt_text`, `width`, and `height`.
+Absent attachments produce `[]`; items without a usable display URL are
+omitted. Existing fields and read signatures are unchanged. OCaml does not
+support record-field defaults: callers constructing these records literally
+must add `media = []`; callers reading records need no changes.
+
+Thread/reply and feed post views normalize images, video thumbnails and the media side of `recordWithMedia#view`. Quoted records and external cards are not commenter attachments. Images use `fullsize` (falling back to `thumb`); videos use `thumbnail`, never the streaming playlist. Width/height are the API’s `aspectRatio` components, not guaranteed pixel dimensions. Video views have no full-size file URL.

@@ -1,4 +1,6 @@
 # Unreleased
+
+- Add `Comments.comment.media` (`Social_reply_media.t list`, empty when absent) for reply attachments. Literal record constructors must add `media = []`; existing readers and method signatures are unchanged. Comment reads request the single `attachment{type,media{image{src,width,height}},url}` field. Photos, video previews, animated image shares and stickers use `media.image.src`; share cards use `Other`. The attachment `url` is a navigation link, never a full-size image URL. Alt text is unavailable; photo full-size URLs use the supplied image source.
 - `CONFIG` inherits the social-core change: `encrypt` / `decrypt` are no longer required members (no SDK operation called them). Configurations that still define them keep compiling.
 
 
