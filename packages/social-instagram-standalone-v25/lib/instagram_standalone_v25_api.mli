@@ -46,6 +46,7 @@ type permission =
   | Content_publish
   | Manage_comments
   | Manage_insights
+  | Manage_messages
 
 val permission_name : t -> permission -> string
 

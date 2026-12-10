@@ -18,6 +18,7 @@
   social_provider_error_detail
   social_meta_graph_error
   social_meta_graph_paging
+  social_meta_messaging
   health_status
   social_secure_random
   social_oauth_pkce

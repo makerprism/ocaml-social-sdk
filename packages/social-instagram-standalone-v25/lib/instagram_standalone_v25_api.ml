@@ -23,6 +23,7 @@ type permission =
   | Content_publish
   | Manage_comments
   | Manage_insights
+  | Manage_messages
 
 let permission_name api permission =
   match api, permission with
@@ -30,10 +31,12 @@ let permission_name api permission =
   | Instagram_login, Content_publish -> "instagram_business_content_publish"
   | Instagram_login, Manage_comments -> "instagram_business_manage_comments"
   | Instagram_login, Manage_insights -> "instagram_business_manage_insights"
+  | Instagram_login, Manage_messages -> "instagram_business_manage_messages"
   | Unified_login, Basic -> "instagram_basic"
   | Unified_login, Content_publish -> "instagram_content_publish"
   | Unified_login, Manage_comments -> "instagram_manage_comments"
   | Unified_login, Manage_insights -> "instagram_manage_insights"
+  | Unified_login, Manage_messages -> "instagram_manage_messages"
 
 let to_string = function
   | Instagram_login -> "instagram_login"

@@ -338,6 +338,14 @@ module OAuth = struct
         granted-scope string. *)
     let comment_management =
       [ Instagram_business_manage_comments ] |> List.map scope_to_string
+
+    (** Scopes reading the account's direct-message conversations and
+        answering them need, as scope strings for comparing against a
+        granted-scope string
+        ({{:https://developers.facebook.com/documentation/instagram-platform/instagram-api-with-instagram-login/messaging-api}Messaging
+         API}). *)
+    let messaging =
+      [ Instagram_business_manage_messages ] |> List.map scope_to_string
   end
 
   (** Generate authorization URL for Instagram Standalone OAuth 2.0 flow
@@ -926,6 +934,7 @@ module Make_coordinated_for (Choice : API_CHOICE) (Config : COORDINATED_CONFIG) 
   let paging_url_hosts = Api.paging_url_hosts api
   let content_publish_permission = Api.permission_name api Api.Content_publish
   let manage_comments_permission = Api.permission_name api Api.Manage_comments
+  let manage_messages_permission = Api.permission_name api Api.Manage_messages
   module OAuth_http = OAuth.Make(Config.Http)
 
   (** {1 Platform Constants} *)
@@ -2787,6 +2796,125 @@ module Make_coordinated_for (Choice : API_CHOICE) (Config : COORDINATED_CONFIG) 
                             message =
                               redact_transport_error
                                 ("Failed to parse reply response: " ^ msg);
+                          }))))
+
+  (** {1 Direct messages}
+
+      Instagram's Conversations and Send APIs, on the account's API host
+      ([graph.instagram.com] for Instagram Login, [graph.facebook.com] for
+      Unified Login), with [instagram_business_manage_messages] /
+      [instagram_manage_messages]. Shapes: {!Social_meta_messaging}. *)
+
+  (** Most bytes of UTF-8 text Instagram accepts in one message. *)
+  let max_message_bytes = 1000
+
+  let conversations_page_uri ~ig_user_id ~messages_limit ~limit position =
+    match (position : Social_meta_graph_paging.position) with
+    | Page_url url ->
+        Social_meta_graph_paging.resolve_page_url ~allowed_hosts:paging_url_hosts
+          ~edge:"conversations" url
+        |> Result.map_error invalid_input
+    | First | After _ | Before _ ->
+        if String.trim ig_user_id = "" then
+          Error (invalid_input "ig_user_id must not be empty")
+        else
+          let params =
+            [
+              ("platform", [ Social_meta_messaging.string_of_inbox Social_meta_messaging.Instagram ]);
+              ("fields", [ Social_meta_messaging.conversation_fields ~messages_limit ]);
+            ]
+            @ (match limit with
+               | Some n -> [ ("limit", [ string_of_int (max 1 (min 50 n)) ]) ]
+               | None -> [])
+            @ Social_meta_graph_paging.cursor_query position
+          in
+          Ok
+            (Uri.of_string
+               (Printf.sprintf "%s/%s/conversations?%s" graph_api_base
+                  (Uri.pct_encode (String.trim ig_user_id))
+                  (Uri.encoded_of_query params)))
+
+  (** One page of the account's conversations
+      ([GET /{ig_user_id}/conversations?platform=instagram]), newest first by
+      [updated_time], each with its newest [messages_limit] messages (default
+      and most {!Social_meta_messaging.max_readable_messages}: Meta returns
+      details for the 20 most recent messages only). Failures keep Graph
+      diagnostics like {!get_user_media_page_detailed}; a paging URL on
+      another host or edge is a [Validation_failure] and sends no request.
+
+      @see <https://developers.facebook.com/documentation/instagram-platform/instagram-api-with-instagram-login/conversations-api> *)
+  let get_conversations_page_detailed ~ig_user_id ~access_token
+      ?(messages_limit = Social_meta_messaging.max_readable_messages)
+      ?(position = Social_meta_graph_paging.First) ?limit on_result =
+    match conversations_page_uri ~ig_user_id ~messages_limit ~limit position with
+    | Error err -> on_result (Error (Social_meta_graph_error.Validation_failure err))
+    | Ok uri ->
+        get_comment_json_with_error
+          ~required_permissions:[ manage_messages_permission ]
+          ~http_error:detailed_response_error
+          ~network_error:detailed_transport_failure
+          ~uri ~access_token
+          (function
+            | Error err -> on_result (Error err)
+            | Ok response -> (
+                match
+                  Social_meta_graph_paging.of_body
+                    ~item:Social_meta_messaging.parse_conversation response.body
+                with
+                | Ok page -> on_result (Ok page)
+                | Error message ->
+                    on_result
+                      (Error
+                         (Social_meta_graph_error.Malformed_response
+                            {
+                              status_code = response.status;
+                              message =
+                                redact_transport_error
+                                  ("Failed to parse conversations response: " ^ message);
+                            }))))
+
+  (** Send a text message to the person [recipient_id] (their
+      Instagram-scoped id) from the account
+      ([POST /{ig_user_id}/messages]); returns the new message's id. Only
+      after the person wrote first, inside the messaging window
+      ({!Social_meta_messaging.messaging_type}). An empty text or one longer
+      than {!max_message_bytes} is a [Validation_failure] and sends nothing.
+
+      @see <https://developers.facebook.com/documentation/instagram-platform/instagram-api-with-instagram-login/messaging-api> *)
+  let send_message_detailed ~ig_user_id ~access_token ~recipient_id ~text
+      ~messaging_type on_result =
+    let refuse message =
+      on_result (Error (Social_meta_graph_error.Validation_failure (invalid_input message)))
+    in
+    if String.trim ig_user_id = "" then refuse "ig_user_id must not be empty"
+    else if String.trim recipient_id = "" then refuse "recipient_id must not be empty"
+    else if String.trim text = "" then refuse "message text must not be empty"
+    else if String.length text > max_message_bytes then
+      refuse (Printf.sprintf "message text is longer than %d bytes" max_message_bytes)
+    else
+      post_comment_form_with_error
+        ~path:(Uri.pct_encode (String.trim ig_user_id) ^ "/messages")
+        ~access_token
+        ~params:
+          (Social_meta_messaging.send_params ~recipient_id:(String.trim recipient_id)
+             ~text messaging_type)
+        ~required_permissions:[ manage_messages_permission ]
+        ~http_error:detailed_response_error
+        ~network_error:detailed_transport_failure
+        (function
+          | Error err -> on_result (Error err)
+          | Ok response -> (
+              match Social_meta_messaging.parse_send_response response.body with
+              | Stdlib.Ok id -> on_result (Ok id)
+              | Stdlib.Error msg ->
+                  on_result
+                    (Error
+                       (Social_meta_graph_error.Malformed_response
+                          {
+                            status_code = response.status;
+                            message =
+                              redact_transport_error
+                                ("Failed to parse send response: " ^ msg);
                           }))))
 
   (** Hide ([hidden:true]) or unhide a comment on the account's media

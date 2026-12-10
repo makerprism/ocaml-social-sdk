@@ -2869,3 +2869,140 @@ let () =
   test_instagram_login_refuses_audio ();
   test_unified_oauth ();
   test_unified_refresh_refused ()
+
+(* ===== Direct messages ===== *)
+
+let conversations_body =
+  {|{"data":[{"id":"aWdfZAG06","updated_time":"2026-12-10T09:12:44+0000",
+     "participants":{"data":[{"username":"karaokecrowd","id":"17841400000000001"},{"username":"venue_bar","id":"6754321"}]},
+     "messages":{"data":[
+       {"id":"m_2","created_time":"2026-12-10T09:12:44+0000","from":{"username":"venue_bar","id":"6754321"},
+        "to":{"data":[{"username":"karaokecrowd","id":"17841400000000001"}]},"message":"Our Friday night moved to Saturday"},
+       {"id":"m_1","created_time":"2026-12-10T09:10:00+0000","from":{"username":"venue_bar","id":"6754321"},
+        "to":{"data":[{"username":"karaokecrowd","id":"17841400000000001"}]},"message":"",
+        "attachments":{"data":[{"id":"a1","image_data":{"url":"https://lookaside.example/img.jpg","preview_url":"https://lookaside.example/p.jpg","width":640,"height":480}}]},
+        "story":{"reply_to":{"link":"https://cdn.example/story.jpg","id":"st_1"}}},
+       {"created_time":"2026-12-10T09:00:00+0000"}]}}],
+   "paging":{"cursors":{"after":"QVFI"},"next":"https://graph.facebook.com/v25.0/17841400000000001/conversations?after=QVFI"}}|}
+
+let test_unified_conversations_page () =
+  unified_account ();
+  Mock_http.set_response { status = 200; headers = []; body = conversations_body };
+  Instagram_unified.get_conversations_page_detailed ~ig_user_id:"17841400000000001"
+    ~access_token:"EAAunified" ~limit:25
+    (function
+      | Ok page -> (
+          assert (page.next_url <> None);
+          match page.data with
+          | [ conversation ] ->
+              assert (conversation.id = "aWdfZAG06");
+              assert (List.length conversation.participants = 2);
+              (* The message without an id is left out, not the page. *)
+              (match conversation.messages with
+               | [ newest; with_media ] ->
+                   assert (newest.text = Some "Our Friday night moved to Saturday");
+                   assert (
+                     Option.map (fun (p : Social_meta_messaging.participant) -> p.username)
+                       newest.from
+                     = Some (Some "venue_bar"));
+                   assert (with_media.text = None);
+                   (match with_media.attachments with
+                    | [ Social_meta_messaging.Image image ] ->
+                        assert (image.width = Some 640)
+                    | _ -> failwith "expected one image");
+                   (match with_media.story with
+                    | Some (Social_meta_messaging.Story_reply { story_id; _ }) ->
+                        assert (story_id = Some "st_1")
+                    | Some (Social_meta_messaging.Story_mention _) | None ->
+                        failwith "expected a story reply")
+               | _ -> failwith "expected two messages")
+          | _ -> failwith "expected one conversation")
+      | Error _ -> failwith "expected a page");
+  (match !Mock_http.requests with
+   | [ ("GET", url, headers, _) ] ->
+       assert (
+         String.starts_with
+           ~prefix:"https://graph.facebook.com/v25.0/17841400000000001/conversations?" url);
+       assert (query_param url "platform" = Some "instagram");
+       assert (query_param url "limit" = Some "25");
+       assert (
+         query_param url "fields"
+         = Some (Social_meta_messaging.conversation_fields ~messages_limit:20));
+       assert (query_param url "appsecret_proof" <> None);
+       assert (List.assoc_opt "Authorization" headers = Some "Bearer EAAunified")
+   | _ -> failwith "expected one GET");
+  (* A paging URL on another host is refused and sends nothing. *)
+  Mock_http.reset ();
+  Instagram_unified.get_conversations_page_detailed ~ig_user_id:"17841400000000001"
+    ~access_token:"EAAunified"
+    ~position:(Social_meta_graph_paging.Page_url "https://evil.example/v25.0/1/conversations")
+    (function
+      | Error (Social_meta_graph_error.Validation_failure _) -> ()
+      | Ok _ | Error _ -> failwith "expected a refused paging URL");
+  assert (!Mock_http.requests = []);
+  print_endline "PASS conversations page"
+
+let test_send_message () =
+  Mock_config.reset ();
+  Mock_http.reset ();
+  Mock_http.set_response
+    { status = 200; headers = []; body = {|{"recipient_id":"6754321","message_id":"m_99"}|} };
+  Instagram.send_message_detailed ~ig_user_id:"17841400000000001" ~access_token:"ig-token"
+    ~recipient_id:"6754321" ~text:"Thanks, fixed!"
+    ~messaging_type:Social_meta_messaging.Response
+    (function Ok id -> assert (id = "m_99") | Error _ -> failwith "expected the message id");
+  (match !Mock_http.requests with
+   | [ ("POST", url, _, body) ] ->
+       assert (url = "https://graph.instagram.com/v25.0/17841400000000001/messages");
+       assert (form_field body "recipient" = Some {|{"id":"6754321"}|});
+       assert (form_field body "message" = Some {|{"text":"Thanks, fixed!"}|});
+       assert (form_field body "messaging_type" = Some "RESPONSE");
+       assert (form_field body "tag" = None)
+   | _ -> failwith "expected one POST");
+  (* The human agent tag goes with MESSAGE_TAG. *)
+  Mock_http.reset ();
+  Mock_http.set_response
+    { status = 200; headers = []; body = {|{"recipient_id":"6754321","message_id":"m_100"}|} };
+  Instagram.send_message_detailed ~ig_user_id:"17841400000000001" ~access_token:"ig-token"
+    ~recipient_id:"6754321" ~text:"Sorry for the wait"
+    ~messaging_type:Social_meta_messaging.Human_agent
+    (function Ok _ -> () | Error _ -> failwith "expected the message id");
+  (match !Mock_http.requests with
+   | [ ("POST", _, _, body) ] ->
+       assert (form_field body "messaging_type" = Some "MESSAGE_TAG");
+       assert (form_field body "tag" = Some "HUMAN_AGENT")
+   | _ -> failwith "expected one POST");
+  (* Outside the window Meta answers 400 / 10 / 2018278; the envelope keeps it. *)
+  Mock_http.reset ();
+  Mock_http.set_response
+    { status = 400; headers = [];
+      body = graph_error_body ~subcode:2018278 ~message:"This message is sent outside of allowed window." 10 };
+  Instagram.send_message_detailed ~ig_user_id:"1" ~access_token:"ig-token"
+    ~recipient_id:"6754321" ~text:"Late"
+    ~messaging_type:Social_meta_messaging.Response
+    (function
+      | Error (Social_meta_graph_error.Http_failure error) ->
+          assert (error.detail.subcode = Some 2018278)
+      | Ok _ | Error _ -> failwith "expected an HTTP failure envelope");
+  (* Empty or too long text is refused before any request. *)
+  Mock_http.reset ();
+  List.iter
+    (fun text ->
+      Instagram.send_message_detailed ~ig_user_id:"1" ~access_token:"ig-token"
+        ~recipient_id:"6754321" ~text ~messaging_type:Social_meta_messaging.Response
+        (function
+          | Error (Social_meta_graph_error.Validation_failure _) -> ()
+          | Ok _ | Error _ -> failwith "expected a validation failure"))
+    [ "   "; String.make 1001 'a' ];
+  assert (!Mock_http.requests = []);
+  assert (
+    Api.permission_name Api.Unified_login Api.Manage_messages = "instagram_manage_messages");
+  assert (
+    Api.permission_name Api.Instagram_login Api.Manage_messages
+    = "instagram_business_manage_messages");
+  assert (OAuth.Scopes.messaging = [ "instagram_business_manage_messages" ]);
+  print_endline "PASS send message"
+
+let () =
+  test_unified_conversations_page ();
+  test_send_message ()

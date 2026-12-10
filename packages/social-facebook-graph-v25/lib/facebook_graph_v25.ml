@@ -86,6 +86,7 @@ module OAuth = struct
         - pages_read_user_content: Read user-generated content on page
         - pages_show_list: Access pages managed by user
         - pages_manage_metadata: Manage webhooks and page settings
+        - pages_messaging: Read and answer the Page's Messenger conversations
         - read_insights: Read insights data for pages, apps, domains
         - public_profile: Access public profile fields (shared across Meta)
         - business_management: Business asset management (shared across Meta)
@@ -103,6 +104,7 @@ module OAuth = struct
       | Pages_read_user_content
       | Pages_show_list
       | Pages_manage_metadata
+      | Pages_messaging
       | Read_insights
       | Public_profile
       | Business_management
@@ -122,6 +124,7 @@ module OAuth = struct
       | Pages_read_user_content -> "pages_read_user_content"
       | Pages_show_list -> "pages_show_list"
       | Pages_manage_metadata -> "pages_manage_metadata"
+      | Pages_messaging -> "pages_messaging"
       | Read_insights -> "read_insights"
       | Public_profile -> "public_profile"
       | Business_management -> "business_management"
@@ -183,6 +186,15 @@ module OAuth = struct
         [pages_manage_engagement] for comment and reply management. *)
     let page_comment_management =
       [ Pages_read_engagement; Pages_read_user_content; Pages_manage_engagement ]
+      |> List.map scope_to_string
+
+    (** Scopes reading a Page's Messenger conversations and answering them
+        need, as scope strings for comparing against a granted-scope string
+        ({{:https://developers.facebook.com/documentation/business-messaging/messenger-platform/conversations}Conversations
+         API}): [pages_messaging], [pages_manage_metadata] and
+        [pages_read_engagement]. *)
+    let page_messaging =
+      [ Pages_read_engagement; Pages_manage_metadata; Pages_messaging ]
       |> List.map scope_to_string
 
     (** Operations that can be performed with Facebook API *)
@@ -3662,6 +3674,123 @@ module Make_internal (Config : COORDINATED_CONFIG)
               match parse_comment_reply response with
               | Stdlib.Ok id -> on_result (Ok id)
               | Stdlib.Error message -> on_result (Error (parse_failure "reply" message))))
+
+  (** {1 Direct messages (Messenger)}
+
+      A Page's Messenger conversations and the Send API, with a Page access
+      token from someone who can do the [MESSAGING] task, and
+      {!Scopes.page_messaging}. Shapes: {!Social_meta_messaging}. *)
+
+  let messaging_permissions = [ "pages_messaging" ]
+
+  (** Most characters of text Messenger accepts in one message. *)
+  let max_message_chars = 2000
+
+  let conversations_page_url ~page_id ~messages_limit ~limit position =
+    match (position : Social_meta_graph_paging.position) with
+    | Page_url url ->
+        Social_meta_graph_paging.resolve_page_url ~allowed_hosts:paging_url_hosts
+          ~edge:"conversations" url
+        |> Result.map Uri.to_string
+        |> Result.map_error invalid_input
+    | First | After _ | Before _ ->
+        if String.trim page_id = "" then Error (invalid_input "page_id must not be empty")
+        else
+          let params =
+            [
+              ("platform", [ Social_meta_messaging.string_of_inbox Social_meta_messaging.Messenger ]);
+              ("fields", [ Social_meta_messaging.conversation_fields ~messages_limit ]);
+            ]
+            @ (match limit with
+               | Some n -> [ ("limit", [ string_of_int (max 1 (min 50 n)) ]) ]
+               | None -> [])
+            @ Social_meta_graph_paging.cursor_query position
+          in
+          Ok
+            (Printf.sprintf "%s/%s/conversations?%s" graph_api_base
+               (Uri.pct_encode (String.trim page_id))
+               (Uri.encoded_of_query params))
+
+  (** One page of the Page's Messenger conversations
+      ([GET /{page_id}/conversations?platform=messenger]), newest first by
+      [updated_time], each with its newest [messages_limit] messages
+      (default and most {!Social_meta_messaging.max_readable_messages}).
+      Failures keep Graph diagnostics like {!get_comments_page_detailed}.
+
+      @see <https://developers.facebook.com/documentation/business-messaging/messenger-platform/conversations> *)
+  let get_page_conversations_page_detailed ~page_id ~access_token
+      ?(messages_limit = Social_meta_messaging.max_readable_messages)
+      ?(position = Social_meta_graph_paging.First) ?limit on_result =
+    match conversations_page_url ~page_id ~messages_limit ~limit position with
+    | Error err -> on_result (Error (Social_meta_graph_error.Validation_failure err))
+    | Ok url ->
+        get_url_with_error ~url ~access_token
+          ~required_permissions:messaging_permissions
+          ~http_error:detailed_response_error
+          ~network_error:detailed_transport_failure
+          (function
+            | Error err -> on_result (Error err)
+            | Ok response -> (
+                match
+                  Social_meta_graph_paging.of_body
+                    ~item:Social_meta_messaging.parse_conversation response.body
+                with
+                | Ok page -> on_result (Ok page)
+                | Error msg ->
+                    on_result
+                      (Error
+                         (Social_meta_graph_error.Malformed_response
+                            {
+                              status_code = response.status;
+                              message =
+                                redact_sensitive_text_if_needed
+                                  ("Failed to parse conversations response: " ^ msg);
+                            }))))
+
+  (** Send a text message as the Page to the person [recipient_id] (their
+      Page-scoped id) ([POST /{page_id}/messages]); returns the new
+      message's id. Only after the person wrote first, inside the messaging
+      window ({!Social_meta_messaging.messaging_type}). An empty text or one
+      longer than {!max_message_chars} is a [Validation_failure] and sends
+      nothing.
+
+      @see <https://developers.facebook.com/documentation/business-messaging/messenger-platform/send-messages> *)
+  let send_page_message_detailed ~page_id ~access_token ~recipient_id ~text
+      ~messaging_type on_result =
+    let refuse message =
+      on_result (Error (Social_meta_graph_error.Validation_failure (invalid_input message)))
+    in
+    let length = Social_text_counter.utf8_codepoint_length text in
+    if String.trim page_id = "" then refuse "page_id must not be empty"
+    else if String.trim recipient_id = "" then refuse "recipient_id must not be empty"
+    else if String.trim text = "" then refuse "message text must not be empty"
+    else if length > max_message_chars then
+      refuse (Printf.sprintf "message text is longer than %d characters" max_message_chars)
+    else
+      post_with_error
+        ~path:(Uri.pct_encode (String.trim page_id) ^ "/messages")
+        ~access_token
+        ~params:
+          (Social_meta_messaging.send_params ~recipient_id:(String.trim recipient_id)
+             ~text messaging_type)
+        ~required_permissions:messaging_permissions
+        ~http_error:detailed_response_error
+        ~network_error:detailed_transport_failure
+        (function
+          | Error err -> on_result (Error err)
+          | Ok response -> (
+              match Social_meta_messaging.parse_send_response response.body with
+              | Stdlib.Ok id -> on_result (Ok id)
+              | Stdlib.Error msg ->
+                  on_result
+                    (Error
+                       (Social_meta_graph_error.Malformed_response
+                          {
+                            status_code = response.status;
+                            message =
+                              redact_sensitive_text_if_needed
+                                ("Failed to parse send response: " ^ msg);
+                          }))))
 
   (** Hide ([hidden:true]) or unhide a comment on a Page's post
       ([POST /{comment_id}] with [is_hidden]; Page comments only). Needs

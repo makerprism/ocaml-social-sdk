@@ -1,4 +1,5 @@
 # Unreleased
+- Add `Social_meta_messaging`: the typed Conversations API and Send API shapes shared by Instagram and Messenger (`conversation`, `message` with attachments, shares, story mentions and story replies, `conversation_fields ~messages_limit`, `send_params` with `Response` or the `HUMAN_AGENT` tag, `parse_send_response`). Pure; the requests live in the provider packages.
 - Add `Social_reply_media.kind` (Image, Video, Animated, Other), `t` and `make` for normalized read-side attachments with display/full-size URLs, alt text and dimensions.
 - **Breaking:** `CONFIG` no longer requires `encrypt` / `decrypt`: no SDK operation ever called them (credential storage encrypts what it persists itself), so a CLI or in-memory consumer no longer implements irrelevant encryption callbacks. Configurations that still define the members keep compiling; they are simply unused. `Config_to_lwt` in `social-lwt` dropped the corresponding wrappers.
 - **Breaking:** removed the unused `Platform_types.account` storage-shaped record (`credentials_encrypted` and friends). Stored-account shape is consumer infrastructure, not a provider fact; nothing in this SDK read it.

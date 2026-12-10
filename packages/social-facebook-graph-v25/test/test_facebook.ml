@@ -4808,3 +4808,51 @@ let () =
     OAuth.Scopes.page_comment_management
     = [ "pages_read_engagement"; "pages_read_user_content"; "pages_manage_engagement" ]);
   print_endline "Facebook scope requirement sets ok"
+
+(* Messenger conversations and the Send API. *)
+let () =
+  assert (
+    OAuth.Scopes.page_messaging
+    = [ "pages_read_engagement"; "pages_manage_metadata"; "pages_messaging" ]);
+  Mock_http.reset ();
+  Mock_http.set_response
+    { Social_core.status = 200; headers = [];
+      body =
+        {|{"data":[{"id":"t_1","updated_time":"2026-12-10T09:12:44+0000",
+           "participants":{"data":[{"name":"Anna Weber","id":"2400001"},{"name":"Venue Page","id":"page_1"}]},
+           "messages":{"data":[{"id":"m_1","created_time":"2026-12-10T09:12:44+0000",
+             "from":{"name":"Anna Weber","id":"2400001"},"message":"Is karaoke on tonight?"}]}}]}|} };
+  Facebook.get_page_conversations_page_detailed ~page_id:"page_1" ~access_token:"pt"
+    (function
+      | Ok { data = [ conversation ]; next_url = None; _ } -> (
+          match conversation.messages with
+          | [ message ] -> assert (message.text = Some "Is karaoke on tonight?")
+          | _ -> assert false)
+      | Ok _ | Error _ -> assert false);
+  (match !Mock_http.requests with
+   | [ ("GET", url, _, _) ] ->
+       assert (string_contains url "https://graph.facebook.com/v25.0/page_1/conversations?");
+       assert (query_param url "platform" = "messenger")
+   | _ -> assert false);
+  Mock_http.reset ();
+  Mock_http.set_response
+    { Social_core.status = 200; headers = [];
+      body = {|{"recipient_id":"2400001","message_id":"m_2"}|} };
+  Facebook.send_page_message_detailed ~page_id:"page_1" ~access_token:"pt"
+    ~recipient_id:"2400001" ~text:"Yes, from 8 pm"
+    ~messaging_type:Social_meta_messaging.Response
+    (function Ok id -> assert (id = "m_2") | Error _ -> assert false);
+  (match !Mock_http.requests with
+   | [ ("POST", url, _, body) ] ->
+       assert (url = "https://graph.facebook.com/v25.0/page_1/messages");
+       assert (string_contains body "messaging_type=RESPONSE")
+   | _ -> assert false);
+  Mock_http.reset ();
+  Facebook.send_page_message_detailed ~page_id:"page_1" ~access_token:"pt"
+    ~recipient_id:"2400001" ~text:(String.make 2001 'a')
+    ~messaging_type:Social_meta_messaging.Response
+    (function
+      | Error (Social_meta_graph_error.Validation_failure _) -> ()
+      | Ok _ | Error _ -> assert false);
+  assert (!Mock_http.requests = []);
+  print_endline "Messenger conversations and send ok"

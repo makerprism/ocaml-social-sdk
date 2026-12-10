@@ -332,5 +332,16 @@ optional original/full-size URL, alt text and dimensions. Bluesky dimensions
 are aspect-ratio components. See each package README for provider limitations.
 Literal record constructors need `media = []`; existing field readers are unchanged.
 
+### Direct messages (Instagram and Messenger)
+
+`Social_meta_messaging` (social-core) types the Conversations API and Send
+API for both inboxes. Instagram: `get_conversations_page_detailed` and
+`send_message_detailed` (either login, the account's host). Facebook Page:
+`get_page_conversations_page_detailed` and `send_page_message_detailed`.
+Meta returns details for the 20 newest messages of a conversation only, and
+a business may only answer a person who wrote first, inside the messaging
+window (`Response`) or within 7 days with the Human Agent tag
+(`Human_agent`). Text only; failures use `Social_meta_graph_error.failure`.
+
 Instagram Comment APIs expose no commenter attachment field: `media` refers
 to the parent post, so Instagram comment types remain unchanged.
