@@ -28,7 +28,7 @@ OCaml SDK for social media APIs. Post content, manage media, handle threads acro
 | `social-linkedin-v2` | LinkedIn API v2 |
 | `social-mastodon-v1` | Mastodon API |
 | `social-facebook-graph-v25` | Facebook Graph API v25 (Pages) |
-| `social-instagram-standalone-v25` | Instagram API v25 with Instagram Business Login (`graph.instagram.com`) |
+| `social-instagram-standalone-v25` | Instagram API v25: Instagram Business Login (`graph.instagram.com`) or Unified Login via Facebook Login for Business (`graph.facebook.com`), including Reel audio |
 | `social-threads-v1` | Threads API v1 |
 | `social-youtube-data-v3` | YouTube Data API v3 |
 | `social-google-business-v4` | Google Business Profile API v4 |

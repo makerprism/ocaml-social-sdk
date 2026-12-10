@@ -2600,3 +2600,247 @@ let () =
         = Some Social_instagram_standalone_v25.Posts.list_fields)
   | [] | _ :: _ -> failwith "expected one GET");
   print_endline "media listing defaults to Posts.list_fields ok"
+
+(* ===== Unified Login and the Audio API ===== *)
+
+module Unified_mock_config = struct
+  include Mock_config
+
+  let sleep ~seconds:_ on_continue _on_error = on_continue ()
+  let with_refresh_lock ~account_id:_ run on_success on_error = run on_success on_error
+end
+
+module Instagram_unified =
+  Make_credentials_only_for (struct let api = Api.Unified_login end) (Unified_mock_config)
+
+let unified_account () =
+  Mock_config.reset ();
+  Mock_config.set_env "FACEBOOK_APP_SECRET" "meta-secret";
+  Mock_config.set_credentials ~account_id:"acc"
+    ~credentials:
+      { access_token = "EAAunified"; refresh_token = None; expires_at = None;
+        auth_type = Bearer; scope = None };
+  Mock_config.set_ig_user_id ~account_id:"acc" ~ig_user_id:"17841400000000001"
+
+let ok_reel_responses () =
+  [ { status = 200; body = {|{"id": "container_1"}|}; headers = [] };
+    { status = 200; body = {|{"status_code": "FINISHED"}|}; headers = [] };
+    { status = 200; body = {|{"id": "media_1"}|}; headers = [] } ]
+
+let form_field body key =
+  List.assoc_opt key (Uri.query_of_encoded body) |> Option.map (String.concat ",")
+
+let audio_config ?audio_volume ?video_volume () =
+  match Audio.configuration ~audio_id:"587784541076604" ?audio_volume ?video_volume () with
+  | Ok config -> config
+  | Error e -> failwith e
+
+let test_api_hosts () =
+  assert (Api.graph_api_base Api.Instagram_login = "https://graph.instagram.com/v25.0");
+  assert (Api.graph_api_base Api.Unified_login = "https://graph.facebook.com/v25.0");
+  assert (Api.of_string (Api.to_string Api.Unified_login) = Some Api.Unified_login);
+  assert (Api.of_string "facebook_login" = None);
+  assert (Api.permission_name Api.Unified_login Api.Content_publish = "instagram_content_publish");
+  print_endline "PASS API hosts and permission names"
+
+let test_audio_configuration_validation () =
+  assert (Result.is_error (Audio.configuration ~audio_id:"" ()));
+  assert (Result.is_error (Audio.configuration ~audio_id:"abc" ()));
+  assert (Result.is_error (Audio.configuration ~audio_id:"1" ~audio_volume:0 ()));
+  assert (Result.is_error (Audio.configuration ~audio_id:"1" ~audio_volume:101 ()));
+  assert (Result.is_error (Audio.configuration ~audio_id:"1" ~video_volume:(-1) ()));
+  assert (Result.is_ok (Audio.configuration ~audio_id:"1" ~video_volume:0 ()));
+  let config = audio_config ~audio_volume:80 ~video_volume:50 () in
+  assert (
+    Audio.configuration_json config
+    = {|{"audio_id":"587784541076604","audio_volume":80,"video_volume":50}|});
+  assert (Audio.configuration_json (audio_config ()) = {|{"audio_id":"587784541076604"}|});
+  assert (not (Audio.video_audible (Audio.mute_video config)));
+  assert (Audio.is_silent_video_rejection "Error: (#2207082) The video has no audio");
+  assert (not (Audio.is_silent_video_rejection "Error 2207026"));
+  print_endline "PASS audio configuration validation"
+
+let test_audio_search_parsing () =
+  let body =
+    {|{"audio":[
+      {"audio_id":"587784541076604","cover_artwork_thumbnail_uri":"https://c/x.jpg","display_artist":"Shuba","duration_in_ms":153760,"audio_type":"music","title":"Birthday Wish","download_url":"https://d/x.m4a"},
+      {"audio_id":"5","title":"Original audio","ig_username":"venue","profile_picture_url":"https://p/y.jpg","audio_type":"original_sound"},
+      {"title":"no id"},
+      {"audio_id":"6","title":"   "}]}|}
+  in
+  (match Audio.parse_search_response ~requested:Audio.Music body with
+   | Ok [ song; sound ] ->
+       assert (song.audio_id = "587784541076604");
+       assert (song.artist = Some "Shuba");
+       assert (song.duration_ms = Some 153760);
+       assert (song.download_url = Some "https://d/x.m4a");
+       assert (song.cover_url = Some "https://c/x.jpg");
+       assert (song.audio_type = Audio.Music);
+       assert (sound.artist = Some "venue");
+       assert (sound.download_url = None);
+       assert (sound.audio_type = Audio.Original_sound)
+   | Ok _ -> failwith "expected two tracks"
+   | Error e -> failwith e);
+  assert (Audio.parse_search_response ~requested:Audio.Music {|{}|} = Ok []);
+  assert (Result.is_error (Audio.parse_search_response ~requested:Audio.Music "nope"));
+  print_endline "PASS audio search parsing"
+
+let test_audio_search_request () =
+  unified_account ();
+  Mock_http.set_response { status = 200; headers = []; body = {|{"audio":[]}|} };
+  Instagram_unified.search_audio_for_account ~account_id:"acc" ~audio_type:Audio.Music
+    ~query:"  "
+    (function Ok [] -> () | Ok _ | Error _ -> failwith "expected an empty list");
+  (match !Mock_http.requests with
+   | [ ("GET", url, headers, _) ] ->
+       assert (String.starts_with ~prefix:"https://graph.facebook.com/v25.0/ig_audio?" url);
+       assert (query_param url "audio_type" = Some "music");
+       assert (query_param url "user_id" = Some "17841400000000001");
+       (* A blank query asks for trending audio: no search_query at all. *)
+       assert (query_param url "search_query" = None);
+       assert (query_param url "appsecret_proof" <> None);
+       assert (List.assoc_opt "Authorization" headers = Some "Bearer EAAunified")
+   | _ -> failwith "expected one GET");
+  Mock_http.reset ();
+  Mock_http.set_response { status = 200; headers = []; body = {|{"audio":[]}|} };
+  Instagram_unified.search_audio_for_account ~account_id:"acc" ~audio_type:Audio.Original_sound
+    ~query:"jazz" (fun _ -> ());
+  (match !Mock_http.requests with
+   | [ ("GET", url, _, _) ] ->
+       assert (query_param url "search_query" = Some "jazz");
+       assert (query_param url "audio_type" = Some "original_sound")
+   | _ -> failwith "expected one GET");
+  (* Instagram Login never sends the request. *)
+  Mock_config.reset ();
+  Instagram.search_audio ~ig_user_id:"1" ~access_token:"IGtoken" ~audio_type:Audio.Music
+    (function Error _ -> () | Ok _ -> failwith "Instagram Login must refuse audio search");
+  assert (!Mock_http.requests = []);
+  print_endline "PASS audio search request"
+
+let test_unified_reel_with_audio () =
+  unified_account ();
+  Mock_http.set_responses (ok_reel_responses ());
+  Instagram_unified.post_reel ~account_id:"acc" ~text:"Reel" ~video_url:"https://e.com/r.mp4"
+    ~audio:(audio_config ~audio_volume:80 ~video_volume:50 ())
+    (handle_outcome (fun id -> assert (id = "media_1")) (fun e -> failwith e));
+  (match List.rev !Mock_http.requests with
+   | ("POST", url, _, body) :: _ ->
+       assert (url = "https://graph.facebook.com/v25.0/17841400000000001/media");
+       assert (form_field body "media_type" = Some "REELS");
+       assert (
+         form_field body "audio_configuration"
+         = Some {|{"audio_id":"587784541076604","audio_volume":80,"video_volume":50}|})
+   | _ -> failwith "expected a container POST first");
+  (* Without audio the container carries no audio_configuration. *)
+  unified_account ();
+  Mock_http.set_responses (ok_reel_responses ());
+  Instagram_unified.post_reel ~account_id:"acc" ~text:"Reel" ~video_url:"https://e.com/r.mp4"
+    (handle_outcome (fun _ -> ()) (fun e -> failwith e));
+  (match List.rev !Mock_http.requests with
+   | ("POST", _, _, body) :: _ -> assert (form_field body "audio_configuration" = None)
+   | _ -> failwith "expected a container POST first");
+  print_endline "PASS Unified Login reel with and without audio"
+
+let test_silent_video_retry () =
+  unified_account ();
+  Mock_http.set_responses
+    ([ { status = 400; headers = [];
+         body = {|{"error":{"message":"Invalid parameter","code":100,"error_subcode":2207082}}|} } ]
+     @ ok_reel_responses ());
+  Instagram_unified.post_reel ~account_id:"acc" ~text:"Reel" ~video_url:"https://e.com/r.mp4"
+    ~audio:(audio_config ())
+    (handle_outcome (fun id -> assert (id = "media_1")) (fun e -> failwith e));
+  let posts =
+    List.rev !Mock_http.requests
+    |> List.filter_map (fun (meth, url, _, body) ->
+           if meth = "POST" && Str.string_match (Str.regexp ".*/media$") url 0 then Some body
+           else None)
+  in
+  (match posts with
+   | [ first; retry ] ->
+       assert (form_field first "audio_configuration" = Some {|{"audio_id":"587784541076604"}|});
+       assert (
+         form_field retry "audio_configuration"
+         = Some {|{"audio_id":"587784541076604","video_volume":0}|})
+   | _ -> failwith "expected one retry with the video muted");
+  (* Already muted: no second attempt, the failure is returned. *)
+  unified_account ();
+  Mock_http.set_responses
+    [ { status = 400; headers = [];
+        body = {|{"error":{"message":"Invalid parameter","code":100,"error_subcode":2207082}}|} } ];
+  Instagram_unified.post_reel ~account_id:"acc" ~text:"Reel" ~video_url:"https://e.com/r.mp4"
+    ~audio:(audio_config ~video_volume:0 ())
+    (function Error_types.Failure _ -> () | _ -> failwith "expected the failure");
+  assert (List.length !Mock_http.requests = 1);
+  print_endline "PASS silent-video rejection retried once with video_volume 0"
+
+let test_instagram_login_refuses_audio () =
+  Mock_config.reset ();
+  Mock_config.set_credentials ~account_id:"acc"
+    ~credentials:
+      { access_token = "IGtoken"; refresh_token = None; expires_at = None;
+        auth_type = Bearer; scope = None };
+  Mock_config.set_ig_user_id ~account_id:"acc" ~ig_user_id:"1";
+  Instagram.post_reel ~account_id:"acc" ~text:"Reel" ~video_url:"https://e.com/r.mp4"
+    ~audio:(audio_config ())
+    (function Error_types.Failure _ -> () | _ -> failwith "expected a refusal");
+  assert (!Mock_http.requests = []);
+  print_endline "PASS Instagram Login refuses audio"
+
+let test_unified_oauth () =
+  let url =
+    Unified_oauth.authorize_url ~client_id:"meta-app" ~config_id:"cfg1"
+      ~redirect_uri:"https://e.com/cb" ~state:"st" ~force_login:true ()
+  in
+  assert (String.starts_with ~prefix:"https://www.facebook.com/v25.0/dialog/oauth?" url);
+  assert (query_param url "config_id" = Some "cfg1");
+  assert (query_param url "response_type" = Some "code");
+  assert (query_param url "override_default_response_type" = Some "true");
+  assert (query_param url "prompt" = Some "login");
+  assert (query_param url "scope" = None);
+  (match Unified_oauth.parse_token_response {|{"access_token":"EAAx","token_type":"bearer"}|} with
+   | Ok creds -> assert (creds.access_token = "EAAx" && creds.expires_at = None)
+   | Error e -> failwith e);
+  (match Unified_oauth.parse_token_response {|{"access_token":"EAAx","expires_in":5184000}|} with
+   | Ok creds -> assert (creds.expires_at <> None)
+   | Error e -> failwith e);
+  assert (Result.is_error (Unified_oauth.parse_token_response {|{"error":{}}|}));
+  (match
+     Unified_oauth.parse_assigned_accounts
+       {|{"data":[{"id":"17841400000000001","username":"venue"},{"username":"no id"}],"paging":{}}|}
+   with
+   | Ok [ { id; username } ] -> assert (id = "17841400000000001" && username = Some "venue")
+   | Ok _ | Error _ -> failwith "expected one account");
+  assert (
+    Unified_oauth.parse_client_business_id {|{"client_business_id":"99","id":"1"}|}
+    = Ok (Some "99"));
+  let module Client = Unified_oauth.Make (Mock_http) in
+  Mock_http.reset ();
+  Mock_http.set_response { status = 200; headers = []; body = {|{"access_token":"EAAx"}|} };
+  Client.exchange_code ~client_id:"meta-app" ~client_secret:"s" ~redirect_uri:"https://e.com/cb"
+    ~code:"c" (function Ok _ -> () | Error _ -> failwith "exchange");
+  (match !Mock_http.requests with
+   | [ ("GET", url, _, _) ] ->
+       assert (String.starts_with ~prefix:"https://graph.facebook.com/v25.0/oauth/access_token?" url);
+       assert (query_param url "client_id" = Some "meta-app")
+   | _ -> failwith "expected one GET");
+  print_endline "PASS Unified Login OAuth"
+
+let test_unified_refresh_refused () =
+  Mock_config.reset ();
+  Instagram_unified.refresh_token ~access_token:"EAAx"
+    (fun _ -> failwith "Unified Login tokens must not refresh")
+    (fun _ -> ());
+  assert (!Mock_http.requests = []);
+  print_endline "PASS Unified Login refresh refused"
+
+let () =
+  test_api_hosts ();
+  test_audio_configuration_validation ();
+  test_audio_search_parsing ();
+  test_audio_search_request ();
+  test_unified_reel_with_audio ();
+  test_silent_video_retry ();
+  test_instagram_login_refuses_audio ();
+  test_unified_oauth ();
+  test_unified_refresh_refused ()

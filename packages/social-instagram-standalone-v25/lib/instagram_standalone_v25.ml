@@ -27,8 +27,20 @@ open Social_core
     version this package targets. Use these instead of writing ["v25.0"] in
     application code, so that a version bump is a dependency bump. *)
 
+(** Which API (Instagram Login or Unified Login) a client talks to; see
+    {!Instagram_standalone_v25_api}. *)
+module Api = Instagram_standalone_v25_api
+
+(** Instagram Audio API types, parsing and [audio_configuration]; see
+    {!Instagram_standalone_v25_audio}. *)
+module Audio = Instagram_standalone_v25_audio
+
+(** Unified Login connect flow ([config_id] login URL, code exchange,
+    assigned accounts); see {!Instagram_standalone_v25_unified_oauth}. *)
+module Unified_oauth = Instagram_standalone_v25_unified_oauth
+
 (** Graph API version, e.g. ["v25.0"]. *)
-let api_version = "v25.0"
+let api_version = Api.api_version
 
 (** Typed insights metrics per media product, account totals, the daily
     [follower_count] insight and the absolute profile counts; see
@@ -796,6 +808,61 @@ type rate_limit_info = {
   percentage_used : float;
 }
 
+(** {1 Result types}
+
+    Defined outside the client functors and re-exported inside them, so the
+    clients for both APIs ({!Make_coordinated_for}) return the same types. *)
+
+type insight_point = {
+  value : int option;
+  end_time : string option;
+}
+
+type account_audience_insights = {
+  account_id : string;
+  since : string;
+  until : string;
+  follower_count : insight_point list;
+      (** The daily [follower_count] insight: each point is that day's
+          change, not the follower total (that is
+          {!Insights.account_counts.followers_count}). Its canonical series
+          is [Follows], like Facebook's [page_daily_follows]. *)
+  reach : insight_point list;
+}
+
+type account_engagement_insights = {
+  account_id : string;
+  since : string;
+  until : string;
+  likes : insight_point list;
+  views : insight_point list;
+  comments : insight_point list;
+  shares : insight_point list;
+  saves : insight_point list;
+  replies : insight_point list;
+}
+
+type media_insights = {
+  post_id : string;
+  views : int option;
+  reach : int option;
+  saved : int option;
+  likes : int option;
+  comments : int option;
+  shares : int option;
+}
+
+type media_item = {
+  id : string;
+  caption : string option;
+  timestamp : string option;
+  media_type : string option;
+  media_url : string option;
+  thumbnail_url : string option;
+  permalink : string option;
+  media_product_type : string option;
+}
+
 (** Configuration shared by {!CONFIG} and {!NONBLOCKING_CONFIG}:
     everything the Instagram Standalone provider needs except the timer. *)
 module type BASE_CONFIG = sig
@@ -844,10 +911,21 @@ module type COORDINATED_CONFIG = sig
     (Error_types.error -> unit) -> unit
 end
 
-module Make_coordinated (Config : COORDINATED_CONFIG) = struct
-  (* Alias of the top-level constant, kept for code that referenced it
-     through the functor. *)
-  let graph_api_base = graph_api_base
+(** The API a client built with {!Make_coordinated_for} talks to. *)
+module type API_CHOICE = sig
+  val api : Api.t
+end
+
+module Make_coordinated_for (Choice : API_CHOICE) (Config : COORDINATED_CONFIG) = struct
+  let api = Choice.api
+
+  (* Every request below is built on this base, so one client talks to one
+     host: graph.instagram.com (Instagram Login) or graph.facebook.com
+     (Unified Login). The request bodies are the same on both. *)
+  let graph_api_base = Api.graph_api_base api
+  let paging_url_hosts = Api.paging_url_hosts api
+  let content_publish_permission = Api.permission_name api Api.Content_publish
+  let manage_comments_permission = Api.permission_name api Api.Manage_comments
   module OAuth_http = OAuth.Make(Config.Http)
 
   (** {1 Platform Constants} *)
@@ -969,7 +1047,7 @@ module Make_coordinated (Config : COORDINATED_CONFIG) = struct
 
   (** Compute HMAC-SHA256 app secret proof *)
   let compute_app_secret_proof ~access_token =
-    match Config.get_env "INSTAGRAM_APP_SECRET" with
+    match Config.get_env (Api.app_secret_env api) with
     | Some app_secret ->
         let digest = Digestif.SHA256.hmac_string ~key:app_secret access_token in
         Some (Digestif.SHA256.to_hex digest)
@@ -1027,7 +1105,7 @@ module Make_coordinated (Config : COORDINATED_CONFIG) = struct
 
         (* Permission errors *)
         | 10 -> "Missing Instagram permissions. Please reconnect your account and grant all requested permissions."
-        | 200 -> "Missing Instagram content publishing permission. Please reconnect and grant instagram_business_content_publish."
+        | 200 -> "Missing Instagram content publishing permission. Please reconnect and grant " ^ content_publish_permission ^ "."
 
         (* Generic fallback *)
         | _ -> Printf.sprintf "Instagram API error (%d): %s" error_code error_message
@@ -1043,7 +1121,7 @@ module Make_coordinated (Config : COORDINATED_CONFIG) = struct
     OAuth.parse_api_error ~status_code ~response_body
 
   let api_error_of_response
-      ?(required_permissions = ["instagram_business_content_publish"]) response =
+      ?(required_permissions = [content_publish_permission]) response =
     Social_meta_graph_error.to_error ~platform:Platform_types.Instagram
       ~status_code:response.status ~required_permissions ~retry_after_seconds:300 response.body
 
@@ -1111,8 +1189,16 @@ module Make_coordinated (Config : COORDINATED_CONFIG) = struct
   let is_token_expired_buffer ~buffer_seconds expires_at_opt =
     Social_token_expiry.is_expired ~buffer_seconds expires_at_opt
 
-  (** Refresh long-lived token (extends validity by 60 days) *)
+  (** Refresh long-lived token (extends validity by 60 days). Instagram
+      Login only: a Unified Login system user token does not expire by
+      default, and one that does is renewed through the Business
+      Integration System User token API, not here, so a refresh fails and
+      the client must connect again. *)
   let refresh_token ~access_token on_success on_error =
+    match api with
+    | Api.Unified_login ->
+        on_error "Unified Login access tokens cannot be refreshed here. Reconnect the Instagram account."
+    | Api.Instagram_login ->
     let params = [
       ("grant_type", ["ig_refresh_token"]);
       ("access_token", [access_token]);
@@ -1176,12 +1262,12 @@ module Make_coordinated (Config : COORDINATED_CONFIG) = struct
 
   (** {1 Insights (P0 Analytics)} *)
 
-  type insight_point = {
+  type nonrec insight_point = insight_point = {
     value : int option;
     end_time : string option;
   }
 
-  type account_audience_insights = {
+  type nonrec account_audience_insights = account_audience_insights = {
     account_id : string;
     since : string;
     until : string;
@@ -1193,7 +1279,7 @@ module Make_coordinated (Config : COORDINATED_CONFIG) = struct
     reach : insight_point list;
   }
 
-  type account_engagement_insights = {
+  type nonrec account_engagement_insights = account_engagement_insights = {
     account_id : string;
     since : string;
     until : string;
@@ -1205,7 +1291,7 @@ module Make_coordinated (Config : COORDINATED_CONFIG) = struct
     replies : insight_point list;
   }
 
-  type media_insights = {
+  type nonrec media_insights = media_insights = {
     post_id : string;
     views : int option;
     reach : int option;
@@ -1790,7 +1876,7 @@ module Make_coordinated (Config : COORDINATED_CONFIG) = struct
       (fun err -> on_result (Error (network_error_of_string err)))
 
   (** Step 1b: Create video container *)
-  let create_video_container ~ig_user_id ~access_token ~video_url ~caption ~alt_text ~media_type ~is_carousel_item ?(user_tags=[]) ?location_id ?(collaborators=[]) ?share_to_feed ?cover_url ?thumb_offset ?audio_name on_result =
+  let create_video_container ~ig_user_id ~access_token ~video_url ~caption ~alt_text ~media_type ~is_carousel_item ?(user_tags=[]) ?location_id ?(collaborators=[]) ?share_to_feed ?cover_url ?thumb_offset ?audio_name ?audio on_result =
     let url = Printf.sprintf "%s/%s/media" graph_api_base ig_user_id in
 
     let base_params = [
@@ -1819,6 +1905,9 @@ module Make_coordinated (Config : COORDINATED_CONFIG) = struct
        | None -> []) @
       (match audio_name with
        | Some name -> [("audio_name", name)]
+       | None -> []) @
+      (match audio with
+       | Some config -> [("audio_configuration", Audio.configuration_json config)]
        | None -> [])
     in
 
@@ -2169,7 +2258,7 @@ module Make_coordinated (Config : COORDINATED_CONFIG) = struct
           with e ->
             on_result (Error (Error_types.Internal_error (Printf.sprintf "Failed to parse comment response: %s" (Printexc.to_string e))))
         else
-          on_result (Error (api_error_of_response ~required_permissions:["instagram_business_manage_comments"] response)))
+          on_result (Error (api_error_of_response ~required_permissions:[manage_comments_permission] response)))
       (fun err -> on_result (Error (network_error_of_string err)))
 
   (** Post a comment using account credentials (auto-refreshes token)
@@ -2188,7 +2277,7 @@ module Make_coordinated (Config : COORDINATED_CONFIG) = struct
   (** {1 Media Listing (H2)} *)
 
   (** Media item returned from the media listing endpoint *)
-  type media_item = {
+  type nonrec media_item = media_item = {
     id : string;
     caption : string option;
     timestamp : string option;
@@ -2387,7 +2476,7 @@ module Make_coordinated (Config : COORDINATED_CONFIG) = struct
      {!detailed_response_error} and {!detailed_transport_failure}, every
      other GET the legacy typed error. *)
   let get_comment_json_with_error ~http_error ~network_error
-      ?(required_permissions = ["instagram_business_manage_comments"])
+      ?(required_permissions = [manage_comments_permission])
       ~uri ~access_token on_result =
     let uri = Uri.add_query_params uri (with_proof ~access_token []) in
     Config.Http.get ~headers:(bearer access_token) (Uri.to_string uri)
@@ -2397,7 +2486,7 @@ module Make_coordinated (Config : COORDINATED_CONFIG) = struct
         else on_result (Error (http_error ~required_permissions response)))
       (fun err -> on_result (Error (network_error err)))
 
-  let get_comment_json ?(required_permissions = ["instagram_business_manage_comments"])
+  let get_comment_json ?(required_permissions = [manage_comments_permission])
       ~uri ~access_token on_result =
     get_comment_json_with_error ~required_permissions ~uri ~access_token
       ~http_error:(fun ~required_permissions response ->
@@ -2425,7 +2514,7 @@ module Make_coordinated (Config : COORDINATED_CONFIG) = struct
 
   let post_comment_form ~path ~access_token ~params on_result =
     post_comment_form_with_error ~path ~access_token ~params
-      ~required_permissions:[ "instagram_business_manage_comments" ]
+      ~required_permissions:[ manage_comments_permission ]
       ~http_error:(fun ~required_permissions response ->
         api_error_of_response ~required_permissions response)
       ~network_error:(fun err -> network_error_of_string (redact_transport_error err))
@@ -2681,7 +2770,7 @@ module Make_coordinated (Config : COORDINATED_CONFIG) = struct
       let comment_id = Uri.pct_encode (String.trim comment_id) in
       post_comment_form_with_error ~path:(comment_id ^ "/replies") ~access_token
         ~params:[ ("message", message) ]
-        ~required_permissions:[ "instagram_business_manage_comments" ]
+        ~required_permissions:[ manage_comments_permission ]
         ~http_error:detailed_response_error
         ~network_error:detailed_transport_failure
         (function
@@ -2732,7 +2821,7 @@ module Make_coordinated (Config : COORDINATED_CONFIG) = struct
             update_rate_limits response;
             if response.status >= 200 && response.status < 300 then
               on_result (expect_success ~what:"delete the comment" response)
-            else on_result (Error (api_error_of_response ~required_permissions:["instagram_business_manage_comments"] response)))
+            else on_result (Error (api_error_of_response ~required_permissions:[manage_comments_permission] response)))
           (fun err -> on_result (Error (network_error_of_string (redact_transport_error err)))))
 
   let with_account_token ~account_id on_result k =
@@ -2767,7 +2856,44 @@ module Make_coordinated (Config : COORDINATED_CONFIG) = struct
         delete_comment ~comment_id ~access_token on_result)
 
   (** Post Reel (short-form video) *)
-  let post_reel ~account_id ~text ~video_url ?(alt_text=None) ?(share_to_feed=None) ?(cover_url=None) ?(thumb_offset=None) ?(audio_name=None) ?(collaborators=[]) ?location_id on_result =
+  (* One attempt at a Reel: container, poll, publish. The error keeps the
+     container's raw status text so [post_reel] can recognise Instagram's
+     silent-video rejection of attached audio. *)
+  let publish_reel_once ~access_token ~ig_user_id ~text ~video_url ~alt_text
+      ~collaborators ?location_id ?share_to_feed ?cover_url ?thumb_offset
+      ?audio_name ?audio on_result =
+    create_video_container ~ig_user_id ~access_token ~video_url
+      ~caption:text ~alt_text ~media_type:"REELS" ~is_carousel_item:false
+      ~collaborators ?location_id
+      ?share_to_feed ?cover_url ?thumb_offset ?audio_name ?audio
+      (function
+        | Ok container_id ->
+            poll_container_status ~container_id ~access_token ~ig_user_id
+              ~attempt:1 ~max_attempts:10
+              (fun media_id -> on_result (Ok media_id))
+              (fun err -> on_result (Error (`Container err)))
+        | Error e -> on_result (Error (`Create e)))
+
+  (* The text to look for Instagram's error code in: the container status,
+     or the raw Graph body of a refused container (the message alone loses
+     the subcode). *)
+  let reel_failure_text = function
+    | `Container text -> text
+    | `Create (Error_types.Api_error { raw_response = Some body; _ }) -> body
+    | `Create e -> Error_types.error_to_string e
+
+  let reel_outcome = function
+    | Ok media_id -> Error_types.Success media_id
+    | Error (`Container err) -> Error_types.Failure (Error_types.Internal_error err)
+    | Error (`Create e) -> Error_types.Failure e
+
+  (** Publish a Reel. [audio] attaches Instagram audio
+      ({!Audio.configuration}); it is refused on [Instagram_login], where
+      Meta does not support it. When Instagram rejects the audio because
+      the video has no sound track (error 2207082) and the video's own
+      volume was not already 0, the Reel is retried once with
+      [video_volume = 0]: a silent video loses nothing by being muted. *)
+  let post_reel ~account_id ~text ~video_url ?(alt_text=None) ?(share_to_feed=None) ?(cover_url=None) ?(thumb_offset=None) ?(audio_name=None) ?(collaborators=[]) ?location_id ?audio on_result =
     (* Validate caption *)
     match validate_post ~text ~media_count:1 () with
     | Error errs -> on_result (Error_types.Failure (Error_types.Validation_error errs))
@@ -2778,33 +2904,71 @@ module Make_coordinated (Config : COORDINATED_CONFIG) = struct
              (* Reject only if URL is clearly an image. Unknown extensions
                 (e.g. presigned S3 URLs) are accepted because the caller
                 already validated the video format via MIME type. *)
-             match classify_media_url video_url with
-             | `Image ->
+             match classify_media_url video_url, api, audio with
+             | `Image, _, _ ->
                  on_result (Error_types.Failure (Error_types.Validation_error [Error_types.Media_unsupported_format "Instagram Reels require a video, not an image"]))
-             | `Unsupported ext ->
+             | `Unsupported ext, _, _ ->
                  on_result (Error_types.Failure (Error_types.Validation_error [Error_types.Media_unsupported_format (Printf.sprintf "Unsupported media format '%s': %s" ext video_url)]))
-             | `Video | `Unknown ->
+             | (`Video | `Unknown), Api.Instagram_login, Some _ ->
+                 on_result (Error_types.Failure (Error_types.Validation_error [Error_types.Media_unsupported_format "Instagram audio needs the Instagram API with Unified Login; this account is connected with Instagram Login"]))
+             | (`Video | `Unknown), (Api.Instagram_login | Api.Unified_login), _ ->
                  ensure_valid_token ~account_id
                    (fun access_token ->
                      Config.get_ig_user_id ~account_id
                        (fun ig_user_id ->
-                         (* Create Reel container with REELS media type *)
-                         create_video_container ~ig_user_id ~access_token ~video_url
-                           ~caption:text ~alt_text ~media_type:"REELS" ~is_carousel_item:false
-                           ~collaborators ?location_id
-                           ?share_to_feed ?cover_url ?thumb_offset ?audio_name
-                           (function
-                             | Ok container_id ->
-                                 (* Poll and publish *)
-                                 poll_container_status ~container_id ~access_token ~ig_user_id
-                                   ~attempt:1 ~max_attempts:10
-                                   (fun media_id -> on_result (Error_types.Success media_id))
-                                   (fun err -> on_result (Error_types.Failure
-                                     (Error_types.Internal_error err)))
-                             | Error e -> on_result (Error_types.Failure e)))
+                         let attempt ?audio k =
+                           publish_reel_once ~access_token ~ig_user_id ~text ~video_url
+                             ~alt_text ~collaborators ?location_id
+                             ?share_to_feed ?cover_url ?thumb_offset ?audio_name ?audio k
+                         in
+                         attempt ?audio (function
+                           | Error failure
+                             when (match audio with
+                                   | Some config -> Audio.video_audible config
+                                   | None -> false)
+                                  && Audio.is_silent_video_rejection (reel_failure_text failure) ->
+                               let muted = Option.map Audio.mute_video audio in
+                               attempt ?audio:muted (fun result -> on_result (reel_outcome result))
+                           | result -> on_result (reel_outcome result)))
                        (fun err -> on_result (Error_types.Failure
                          (Error_types.Internal_error err))))
                    (fun err -> on_result (Error_types.Failure err)))
+
+  (** {1 Instagram Audio} *)
+
+  (** Search audio for Reels: [GET /ig_audio]. An empty [query] returns
+      trending audio. Unified Login only; on Instagram Login the result is
+      an error without a request. *)
+  let search_audio ~ig_user_id ~access_token ~audio_type ?query on_result =
+    match api with
+    | Api.Instagram_login ->
+        on_result (Error (Error_types.Internal_error "Instagram audio search needs the Instagram API with Unified Login"))
+    | Api.Unified_login ->
+        let params =
+          Audio.search_params ~ig_user_id ~audio_type ~query
+          @ (match compute_app_secret_proof ~access_token with
+             | Some proof -> [ ("appsecret_proof", [ proof ]) ]
+             | None -> [])
+        in
+        let url = Printf.sprintf "%s/ig_audio?%s" graph_api_base (Uri.encoded_of_query params) in
+        Config.Http.get ~headers:[ ("Authorization", "Bearer " ^ access_token) ] url
+          (fun response ->
+            update_rate_limits response;
+            if response.status >= 200 && response.status < 300 then
+              match Audio.parse_search_response ~requested:audio_type response.body with
+              | Ok tracks -> on_result (Ok tracks)
+              | Error message -> on_result (Error (Error_types.Internal_error message))
+            else on_result (Error (api_error_of_response response)))
+          (fun err -> on_result (Error (network_error_of_string err)))
+
+  (** {!search_audio} with the account's stored token and IG user id. *)
+  let search_audio_for_account ~account_id ~audio_type ?query on_result =
+    ensure_valid_token ~account_id
+      (fun access_token ->
+        Config.get_ig_user_id ~account_id
+          (fun ig_user_id -> search_audio ~ig_user_id ~access_token ~audio_type ?query on_result)
+          (fun err -> on_result (Error (Error_types.Internal_error err))))
+      (fun err -> on_result (Error err))
 
   (** {1 Instagram Stories} *)
 
@@ -3099,6 +3263,11 @@ module Make_coordinated (Config : COORDINATED_CONFIG) = struct
       Ok ()
 end
 
+(** The Instagram Login client (graph.instagram.com), as before
+    {!Make_coordinated_for} existed. *)
+module Make_coordinated (Config : COORDINATED_CONFIG) =
+  Make_coordinated_for (struct let api = Api.Instagram_login end) (Config)
+
 module Make_nonblocking (Config : NONBLOCKING_CONFIG) = Make_coordinated (struct
   include Config
 
@@ -3122,6 +3291,15 @@ end
     All typed results, credential persistence, and locking are preserved. *)
 module Make_credentials_only (Config : COORDINATED_CONFIG) =
   Make_coordinated (struct
+    include Config
+    let update_health_status = Health_status.ignore_updates
+  end)
+
+(** {!Make_credentials_only} for either API: [Make_credentials_only_for
+    (struct let api = Api.Unified_login end) (Config)] talks to
+    graph.facebook.com with a Unified Login token. *)
+module Make_credentials_only_for (Choice : API_CHOICE) (Config : COORDINATED_CONFIG) =
+  Make_coordinated_for (Choice) (struct
     include Config
     let update_health_status = Health_status.ignore_updates
   end)
