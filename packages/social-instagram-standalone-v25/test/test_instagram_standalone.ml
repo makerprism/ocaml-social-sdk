@@ -2824,6 +2824,31 @@ let test_unified_oauth () =
        assert (String.starts_with ~prefix:"https://graph.facebook.com/v25.0/oauth/access_token?" url);
        assert (query_param url "client_id" = Some "meta-app")
    | _ -> failwith "expected one GET");
+  (* Every page of shared accounts is read; paging.next is re-signed. *)
+  Mock_http.reset ();
+  Mock_http.set_responses
+    [ { status = 200; headers = [];
+        body =
+          {|{"data":[{"id":"1","username":"one"}],"paging":{"next":"https://graph.facebook.com/v25.0/122/assigned_instagram_accounts?fields=id%2Cusername&after=QVFI&access_token=OLD"}}|} };
+      { status = 200; headers = []; body = {|{"data":[{"id":"2","username":"two"}],"paging":{}}|} } ];
+  Client.get_assigned_accounts ~access_token:"EAAx" ~app_secret:"s" (function
+    | Ok accounts -> assert (List.map (fun (a : Unified_oauth.assigned_account) -> a.id) accounts = [ "1"; "2" ])
+    | Error _ -> failwith "assigned accounts");
+  (match List.rev !Mock_http.requests with
+   | [ _; ("GET", second, _, _) ] ->
+       assert (query_param second "after" = Some "QVFI");
+       assert (query_param second "access_token" = Some "EAAx");
+       assert (query_param second "appsecret_proof" <> None)
+   | _ -> failwith "expected two GETs");
+  (* A next page on another host is refused, never sent the token. *)
+  Mock_http.reset ();
+  Mock_http.set_responses
+    [ { status = 200; headers = [];
+        body = {|{"data":[{"id":"1"}],"paging":{"next":"https://evil.example/assigned_instagram_accounts"}}|} } ];
+  Client.get_assigned_accounts ~access_token:"EAAx" ~app_secret:"s" (function
+    | Ok _ -> failwith "foreign paging host accepted"
+    | Error _ -> ());
+  assert (List.length !Mock_http.requests = 1);
   print_endline "PASS Unified Login OAuth"
 
 let test_unified_refresh_refused () =

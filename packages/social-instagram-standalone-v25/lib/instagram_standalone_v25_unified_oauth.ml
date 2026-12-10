@@ -61,19 +61,29 @@ let parse_token_response body =
               scope = None;
             })
 
-let parse_assigned_accounts body =
+let assigned_accounts_edge = "assigned_instagram_accounts"
+
+let parse_assigned_accounts_page body =
   parse body (fun json ->
       match member "data" json with
       | `List items ->
-          Ok
-            (List.filter_map
-               (fun item ->
-                 Option.map
-                   (fun id -> { id; username = text (member "username" item) })
-                   (id_text (member "id" item)))
-               items)
+          let accounts =
+            List.filter_map
+              (fun item ->
+                Option.map
+                  (fun id -> { id; username = text (member "username" item) })
+                  (id_text (member "id" item)))
+              items
+          in
+          Ok (accounts, text (member "next" (member "paging" json)))
       | `Null | `Bool _ | `Int _ | `Float _ | `String _ | `Assoc _ ->
           Error "assigned_instagram_accounts answer has no data list")
+
+let parse_assigned_accounts body = Result.map fst (parse_assigned_accounts_page body)
+
+(* A business portfolio can share more accounts than one page holds. The cap
+   bounds a [paging.next] that never ends. *)
+let max_assigned_account_pages = 20
 
 let parse_client_business_id body =
   parse body (fun json -> Ok (id_text (member "client_business_id" json)))
@@ -146,11 +156,38 @@ module Make (Http : Social_core.HTTP_CLIENT) = struct
     in
     Printf.sprintf "%s/%s?%s" (Api.graph_api_base api) path query
 
+  (* [paging.next] is checked (host graph.facebook.com, same edge) and
+     stripped of credentials before the token is attached again. *)
+  let next_page_url ~access_token ~app_secret next =
+    match
+      Social_meta_graph_paging.resolve_page_url ~allowed_hosts:(Api.paging_url_hosts api)
+        ~edge:assigned_accounts_edge next
+    with
+    | Error reason -> Error (Error_types.Internal_error ("assigned accounts paging: " ^ reason))
+    | Ok uri ->
+        Ok
+          (Uri.to_string
+             (Uri.add_query_params' uri
+                [ ("access_token", access_token);
+                  ("appsecret_proof", app_secret_proof ~app_secret ~access_token) ]))
+
   let get_assigned_accounts ~access_token ~app_secret on_result =
-    get_json
-      (authed_url ~access_token ~app_secret ~path:"me/assigned_instagram_accounts"
+    let rec page ~pages_left ~accounts url =
+      get_json url parse_assigned_accounts_page (function
+        | Error error -> on_result (Error error)
+        | Ok (more, next) -> (
+            let accounts = List.rev_append more accounts in
+            match next with
+            | None -> on_result (Ok (List.rev accounts))
+            | Some _ when pages_left <= 1 -> on_result (Ok (List.rev accounts))
+            | Some next -> (
+                match next_page_url ~access_token ~app_secret next with
+                | Error error -> on_result (Error error)
+                | Ok url -> page ~pages_left:(pages_left - 1) ~accounts url)))
+    in
+    page ~pages_left:max_assigned_account_pages ~accounts:[]
+      (authed_url ~access_token ~app_secret ~path:("me/" ^ assigned_accounts_edge)
          ~fields:"id,username")
-      parse_assigned_accounts on_result
 
   let get_client_business_id ~access_token ~app_secret on_result =
     get_json

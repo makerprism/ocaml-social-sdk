@@ -51,7 +51,9 @@ module Make (_ : Social_core.HTTP_CLIENT) : sig
     client_id:string -> client_secret:string -> redirect_uri:string -> code:string ->
     ((Social_core.credentials, Error_types.error) result -> unit) -> unit
 
-  (** [GET /me/assigned_instagram_accounts?fields=id,username]. *)
+  (** [GET /me/assigned_instagram_accounts?fields=id,username], following
+      [paging.next] (graph.facebook.com, same edge only; at most 20 pages)
+      so every shared account is returned. *)
   val get_assigned_accounts :
     access_token:string -> app_secret:string ->
     ((assigned_account list, Error_types.error) result -> unit) -> unit
