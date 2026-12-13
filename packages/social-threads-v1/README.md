@@ -80,9 +80,9 @@ Additional scopes you may need in your app setup (depending on features):
 
 ## Known Gaps
 
-- Media support is currently limited to one URL per post (no carousel support yet).
+- `post_single` takes one media URL per post; `post_carousel` posts several as a carousel.
 - Media-only posts are supported (empty/whitespace text with one media URL).
-- Preflight media validation is extension-based and should be hardened with metadata checks.
+- Preflight media validation is extension-based for URL-only callers; an extensionless URL (signed media-proxy URLs, CDN links) is refused unless `?media_info` declares its kind (see the root README, "Declaring what a media URL is").
 - Publish calls do not auto-retry by default to avoid duplicate posts; use idempotency keys when you add external retries.
 - Asynchronous container status polling is not implemented; publish flow is synchronous create->publish.
 

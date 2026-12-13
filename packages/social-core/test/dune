@@ -92,3 +92,8 @@
  (name test_social_meta_messaging)
  (modules test_social_meta_messaging)
  (libraries social-core yojson uri))
+
+(test
+ (name test_social_media_info)
+ (modules test_social_media_info)
+ (libraries social-core))

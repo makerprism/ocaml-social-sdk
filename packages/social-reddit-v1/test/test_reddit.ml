@@ -2316,3 +2316,234 @@ let test_coordinated_refresh () =
   assert ((List.assoc "account" !Mock_config.credentials_store).Social_core.refresh_token = Some "current-refresh")
 
 let () = test_coordinated_refresh ()
+
+(* ---- Declared media kinds (Social_media_info) ---- *)
+
+let rd_signed_video = "https://media.example.com/serve/a2V5/1712345678/c2lnVmlkZW8"
+let rd_signed_poster = "https://media.example.com/serve/a2V5/1712345678/c2lnUG9zdGVy"
+let rd_declared kind = Some (Social_media_info.of_kind kind)
+
+let rd_ok_info ~kind ?mime_type ?filename () =
+  match Social_media_info.make ~kind ?mime_type ?filename () with
+  | Ok info -> Some info
+  | Error error -> failwith (Error_types.validation_error_to_string error)
+
+(* A form field of a urlencoded body, still percent-encoded. *)
+let rd_form_field body name =
+  String.split_on_char '&' body
+  |> List.find_map (fun pair ->
+         match String.index_opt pair '=' with
+         | Some i when String.sub pair 0 i = name ->
+             Some (String.sub pair (i + 1) (String.length pair - i - 1))
+         | Some _ | None -> None)
+
+let rd_download ~content_type = { status = 200; body = "bytes"; headers = [ ("content-type", content_type) ] }
+
+let rd_lease key = {
+  status = 200;
+  body = Printf.sprintf
+    {|{"args": {"action": "https://reddit-upload.s3.amazonaws.com",
+                "fields": [{"name": "key", "value": "%s"}]},
+       "asset": {"asset_id": "asset_%s"}}|} key key;
+  headers = [];
+}
+
+let rd_s3_ok = { status = 204; body = ""; headers = [] }
+
+let rd_submit_ok = {
+  status = 200;
+  body = {|{"json": {"errors": [], "data": {"id": "post_1", "name": "t3_post_1", "url": "u"}}}|};
+  headers = [];
+}
+
+(* (filepath, mimetype) of every upload-lease request, in order. *)
+let rd_leases () =
+  List.rev !Mock_http.requests
+  |> List.filter_map (fun (meth, url, _, body) ->
+         if meth = "POST" && string_contains url "/api/media/asset.json" then
+           Some (rd_form_field body "filepath", rd_form_field body "mimetype")
+         else None)
+
+let rd_submit_body () =
+  List.rev !Mock_http.requests
+  |> List.filter_map (fun (meth, url, _, body) ->
+         if meth = "POST" && string_contains url "/api/submit" then Some body else None)
+  |> function [ body ] -> body | _ -> failwith "expected one submit"
+
+let rd_post_single ?media_info ~responses media_urls =
+  Mock_config.setup_valid_credentials ();
+  Mock_http.set_responses responses;
+  Reddit.post_single ~account_id:"test_account" ~subreddit:"test" ~title:"t" ~media_urls
+    ?media_info ()
+    (handle_outcome (fun _ -> ()) (fun err -> failwith ("post_single failed: " ^ err)))
+
+let video_flow_responses ~content_type =
+  [ rd_download ~content_type; rd_lease "v"; rd_s3_ok; rd_submit_ok ]
+
+let test_reddit_media_info_video_lease () =
+  (* Review item: post_single's video flow must hand the declaration to the
+     lease. Declared Video with no filename: the lease is "video.mp4" and
+     video/mp4 although the proxy served application/octet-stream, never
+     the signature segment. *)
+  rd_post_single ~media_info:[ rd_declared Platform_types.Video ]
+    ~responses:(video_flow_responses ~content_type:"application/octet-stream")
+    [ rd_signed_video ];
+  assert (rd_leases () = [ (Some "video.mp4", Some "video%2Fmp4") ]);
+  assert (rd_form_field (rd_submit_body ()) "kind" = Some "video");
+  (* Declared filename and MIME type are used verbatim. *)
+  rd_post_single
+    ~media_info:[ rd_ok_info ~kind:Platform_types.Video ~mime_type:"video/quicktime" ~filename:"clip.mov" () ]
+    ~responses:(video_flow_responses ~content_type:"video/mp4")
+    [ rd_signed_video ];
+  assert (rd_leases () = [ (Some "clip.mov", Some "video%2Fquicktime") ]);
+  (* Declared Video, no MIME type, a video download type: kept, and the
+     file name follows it. *)
+  rd_post_single ~media_info:[ rd_declared Platform_types.Video ]
+    ~responses:(video_flow_responses ~content_type:"video/webm")
+    [ rd_signed_video ];
+  assert (rd_leases () = [ (Some "video.webm", Some "video%2Fwebm") ]);
+  (* URL-only: unchanged, the last path segment is still the file name. *)
+  rd_post_single ~responses:(video_flow_responses ~content_type:"video/mp4") [ rd_signed_video ];
+  assert (rd_leases () = [ (Some "c2lnVmlkZW8", Some "video%2Fmp4") ]);
+  print_endline "✓ Reddit post_single video lease follows media_info"
+
+let test_reddit_media_info_poster () =
+  rd_post_single
+    ~media_info:[ rd_declared Platform_types.Video; rd_declared Platform_types.Image ]
+    ~responses:[
+      rd_download ~content_type:"video/mp4"; rd_lease "v"; rd_s3_ok;
+      rd_download ~content_type:"application/octet-stream"; rd_lease "p"; rd_s3_ok;
+      rd_submit_ok ]
+    [ rd_signed_video; rd_signed_poster ];
+  assert (rd_leases ()
+          = [ (Some "video.mp4", Some "video%2Fmp4"); (Some "poster.jpg", Some "image%2Fjpeg") ]);
+  assert (rd_form_field (rd_submit_body ()) "video_poster_url" <> None);
+  (* A poster declared as a video is dropped without being downloaded. *)
+  rd_post_single
+    ~media_info:[ rd_declared Platform_types.Video; rd_declared Platform_types.Video ]
+    ~responses:(video_flow_responses ~content_type:"video/mp4")
+    [ rd_signed_video; "https://cdn.example.com/poster.jpg" ];
+  assert (List.length (rd_leases ()) = 1);
+  assert (rd_form_field (rd_submit_body ()) "video_poster_url" = None);
+  print_endline "✓ Reddit video poster follows media_info"
+
+let test_reddit_media_info_kind_wins () =
+  (* Declared Image on a .mp4 URL: an image post, nothing downloaded. *)
+  rd_post_single ~media_info:[ rd_declared Platform_types.Image ] ~responses:[ rd_submit_ok ]
+    [ "https://cdn.example.com/clip.mp4" ];
+  assert (List.length !Mock_http.requests = 1);
+  assert (rd_form_field (rd_submit_body ()) "kind" = Some "image");
+  (* Declared Image on an extensionless URL: same, no video attempt. *)
+  rd_post_single ~media_info:[ rd_declared Platform_types.Image ] ~responses:[ rd_submit_ok ]
+    [ rd_signed_video ];
+  assert (List.length !Mock_http.requests = 1);
+  (* Declared Video on a .jpg URL: the native video flow. *)
+  rd_post_single ~media_info:[ rd_declared Platform_types.Video ]
+    ~responses:(video_flow_responses ~content_type:"video/mp4")
+    [ "https://cdn.example.com/frame.jpg" ];
+  assert (rd_leases () = [ (Some "video.mp4", Some "video%2Fmp4") ]);
+  assert (rd_form_field (rd_submit_body ()) "kind" = Some "video");
+  print_endline "✓ Reddit declared kind beats the URL extension"
+
+let rd_expect_validation_error label = function
+  | Error_types.Failure (Error_types.Validation_error [ (Error_types.Option_conflict _ | Error_types.Media_unsupported_format _) ]) ->
+      assert (!Mock_http.requests = [])
+  | _ -> failwith (label ^ ": expected a validation error before any request")
+
+let test_reddit_media_info_gallery () =
+  let items =
+    [ { media_url = rd_signed_video; caption = None; outbound_url = None };
+      { media_url = rd_signed_poster; caption = None; outbound_url = None } ]
+  in
+  Mock_config.setup_valid_credentials ();
+  Mock_http.set_responses [
+    rd_download ~content_type:"application/octet-stream"; rd_lease "a"; rd_s3_ok;
+    rd_download ~content_type:"image/png"; rd_lease "b"; rd_s3_ok;
+    { status = 200; body = {|{"json": {"errors": [], "data": {"id": "g1"}}}|}; headers = [] } ];
+  Reddit.submit_gallery_post ~account_id:"test_account" ~subreddit:"test" ~title:"t" ~items
+    ~media_info:[ rd_declared Platform_types.Image;
+                  rd_ok_info ~kind:Platform_types.Image ~filename:"second.png" () ]
+    ()
+    (handle_outcome (fun id -> assert (id = "g1")) (fun err -> failwith err));
+  assert (rd_leases ()
+          = [ (Some "image.jpg", Some "image%2Fjpeg"); (Some "second.png", Some "image%2Fpng") ]);
+  (* URL-only gallery: unchanged. *)
+  Mock_config.setup_valid_credentials ();
+  Mock_http.set_responses [
+    rd_download ~content_type:"image/png"; rd_lease "a"; rd_s3_ok;
+    rd_download ~content_type:"image/png"; rd_lease "b"; rd_s3_ok;
+    { status = 200; body = {|{"json": {"errors": [], "data": {"id": "g2"}}}|}; headers = [] } ];
+  Reddit.submit_gallery_post ~account_id:"test_account" ~subreddit:"test" ~title:"t" ~items ()
+    (handle_outcome (fun _ -> ()) (fun err -> failwith err));
+  assert (rd_leases ()
+          = [ (Some "c2lnVmlkZW8", Some "image%2Fpng"); (Some "c2lnUG9zdGVy", Some "image%2Fpng") ]);
+  (* A declared video in a gallery, and a misaligned list, are refused. *)
+  Mock_config.setup_valid_credentials ();
+  Reddit.submit_gallery_post ~account_id:"test_account" ~subreddit:"test" ~title:"t" ~items
+    ~media_info:[ None; rd_declared Platform_types.Video ] ()
+    (rd_expect_validation_error "gallery video");
+  Mock_config.setup_valid_credentials ();
+  Reddit.submit_gallery_post ~account_id:"test_account" ~subreddit:"test" ~title:"t" ~items
+    ~media_info:[ None ] () (rd_expect_validation_error "gallery length");
+  print_endline "✓ Reddit gallery leases follow media_info"
+
+let test_reddit_media_info_refuses_non_media () =
+  let expect_refusal label = function
+    | Error_types.Failure (Error_types.Validation_error [ Error_types.Media_unsupported_format _ ]) ->
+        assert (rd_leases () = [])
+    | _ -> failwith (label ^ ": expected Media_unsupported_format without a lease")
+  in
+  (* A declared video whose download is an error page or an image is not
+     uploaded: the declaration does not override real content types. *)
+  List.iter
+    (fun content_type ->
+      Mock_config.setup_valid_credentials ();
+      Mock_http.set_responses (video_flow_responses ~content_type);
+      Reddit.post_single ~account_id:"test_account" ~subreddit:"test" ~title:"t"
+        ~media_urls:[ rd_signed_video ] ~media_info:[ rd_declared Platform_types.Video ] ()
+        (expect_refusal content_type))
+    [ "text/html"; "application/json"; "image/png" ];
+  (* An optional poster the declaration cannot vouch for is skipped. *)
+  rd_post_single
+    ~media_info:[ rd_declared Platform_types.Video; rd_declared Platform_types.Image ]
+    ~responses:[
+      rd_download ~content_type:"video/mp4"; rd_lease "v"; rd_s3_ok;
+      rd_download ~content_type:"text/html"; rd_submit_ok ]
+    [ rd_signed_video; rd_signed_poster ];
+  assert (List.length (rd_leases ()) = 1);
+  assert (rd_form_field (rd_submit_body ()) "video_poster_url" = None);
+  (* A gallery image served as JSON is refused. *)
+  Mock_config.setup_valid_credentials ();
+  Mock_http.set_responses [ rd_download ~content_type:"application/json" ];
+  Reddit.submit_gallery_post ~account_id:"test_account" ~subreddit:"test" ~title:"t"
+    ~items:[ { media_url = rd_signed_video; caption = None; outbound_url = None };
+             { media_url = rd_signed_poster; caption = None; outbound_url = None } ]
+    ~media_info:[ rd_declared Platform_types.Image; None ] ()
+    (expect_refusal "gallery");
+  print_endline "✓ Reddit declared media refuses contradicting or non-media downloads"
+
+let test_reddit_media_info_validation () =
+  Mock_config.setup_valid_credentials ();
+  Reddit.post_single ~account_id:"test_account" ~subreddit:"test" ~title:"t"
+    ~media_urls:[ rd_signed_video ] ~media_info:[ None; None ] ()
+    (rd_expect_validation_error "post_single length");
+  Mock_config.setup_valid_credentials ();
+  Reddit.submit_video_post ~account_id:"test_account" ~subreddit:"test" ~title:"t"
+    ~video_url:rd_signed_video ~video_info:(Social_media_info.of_kind Platform_types.Image) ()
+    (rd_expect_validation_error "submit_video_post declared image");
+  (* post_to_subreddits forwards media_info to every post. *)
+  Mock_config.setup_valid_credentials ();
+  Mock_http.set_responses (video_flow_responses ~content_type:"application/octet-stream");
+  Reddit.post_to_subreddits ~account_id:"test_account" ~subreddits:[ "one" ] ~title:"t"
+    ~media_urls:[ rd_signed_video ] ~media_info:[ rd_declared Platform_types.Video ] ()
+    (fun _ -> ());
+  assert (rd_leases () = [ (Some "video.mp4", Some "video%2Fmp4") ]);
+  print_endline "✓ Reddit media_info validation and forwarding"
+
+let () =
+  test_reddit_media_info_video_lease ();
+  test_reddit_media_info_poster ();
+  test_reddit_media_info_kind_wins ();
+  test_reddit_media_info_gallery ();
+  test_reddit_media_info_refuses_non_media ();
+  test_reddit_media_info_validation ()

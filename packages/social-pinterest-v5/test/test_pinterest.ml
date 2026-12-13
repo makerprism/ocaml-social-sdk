@@ -68,8 +68,21 @@ module Mock_http = struct
     | None -> on_error "No mock response set"
   
   let post_multipart ?(headers=[]) ~parts url on_success on_error =
-    let _body_str = Printf.sprintf "multipart with %d parts" (List.length parts) in
-    requests := ("POST_MULTIPART", url, headers, "") :: !requests;
+    (* The body slot records the file part as "<content type> <filename>",
+       which is what the upload tests assert on. *)
+    let file_part =
+      List.find_map
+        (fun (part : Social_core.multipart_part) ->
+          if part.name = "file" then
+            Some (Printf.sprintf "%s %s"
+                    (Option.value part.content_type ~default:"")
+                    (Option.value part.filename ~default:""))
+          else None)
+        parts
+    in
+    requests :=
+      ("POST_MULTIPART", url, headers, Option.value file_part ~default:"")
+      :: !requests;
     match get_next_response () with
     | Some response -> on_success response
     | None -> on_error "No mock response set"
@@ -1628,3 +1641,159 @@ let test_coordinated_refresh () =
   assert ((List.assoc "account" !Mock_config.credentials_store).Social_core.refresh_token = Some "rotated-refresh")
 
 let () = test_coordinated_refresh ()
+
+(* ---- Declared media kinds (Social_media_info) ---- *)
+
+let pin_signed_video = "https://media.example.com/serve/a2V5/1712345678/dmlkZW8"
+let pin_signed_cover = "https://media.example.com/serve/a2V5/1712345678/Y292ZXI"
+let pin_declared kind = Some (Social_media_info.of_kind kind)
+
+(* Board, video download (with [content_type]), register, upload, status. *)
+let pin_video_responses ~content_type = [
+  { status = 200; body = {|{"items":[{"id":"board_123"}]}|}; headers = [] };
+  { status = 200; body = "video_bytes"; headers = [ ("content-type", content_type) ] };
+  { status = 201; body =
+    {|{"media_id":"media_456","upload_url":"https://uploads.pinterest.com","upload_parameters":{"key":"k"}}|};
+    headers = [] };
+  { status = 204; body = ""; headers = [] };
+  { status = 200; body = {|{"media_id":"media_456","status":"succeeded"}|}; headers = [] };
+]
+
+let pin_ok = { status = 201; body = {|{"id":"pin_1"}|}; headers = [] }
+
+let pin_post ?media_info ~responses media_urls =
+  setup_valid_credentials ();
+  Mock_http.set_responses responses;
+  let result = ref None in
+  Pinterest.post_single ~account_id:"test_account" ~text:"t" ~board_id:"board_123"
+    ~media_urls ?media_info (fun outcome -> result := Some outcome);
+  (match !result with
+   | Some (Error_types.Success _) -> ()
+   | Some (Error_types.Failure err) -> failwith (Error_types.error_to_string err)
+   | Some (Error_types.Partial_success _) | None -> failwith "expected a pin");
+  List.rev !Mock_http.requests
+
+let pin_media_source requests =
+  match List.rev requests with
+  | (_, _, _, body) :: _ -> Yojson.Basic.Util.member "media_source" (Yojson.Basic.from_string body)
+  | [] -> failwith "no pin request"
+
+let pin_field name source =
+  match Yojson.Basic.Util.member name source with
+  | `String value -> Some value
+  | _ -> None
+
+let test_pinterest_media_info () =
+  (* board_id is given, so the board lookup response is not consumed. *)
+  let video_responses ~content_type = List.tl (pin_video_responses ~content_type) in
+  (* Extensionless video + extensionless cover, both declared: video pin, the
+     cover is used as is (no download) and the upload carries video/mp4
+     although the proxy served application/octet-stream. *)
+  let requests =
+    pin_post
+      ~media_info:[ pin_declared Platform_types.Video; pin_declared Platform_types.Image ]
+      ~responses:(video_responses ~content_type:"application/octet-stream" @ [ pin_ok ])
+      [ pin_signed_video; pin_signed_cover ]
+  in
+  let source = pin_media_source requests in
+  assert (pin_field "source_type" source = Some "video_id");
+  assert (pin_field "cover_image_url" source = Some pin_signed_cover);
+  assert (List.exists (fun (meth, _, _, body) -> meth = "POST_MULTIPART" && body = "video/mp4 video.mp4") requests);
+  assert (not (List.exists (fun (meth, url, _, _) -> meth = "GET" && url = pin_signed_cover) requests));
+  (* Declared Image on a .mp4 URL: an image pin, no video download. *)
+  let requests =
+    pin_post ~media_info:[ pin_declared Platform_types.Image ] ~responses:[ pin_ok ]
+      [ "https://cdn.example.com/clip.mp4" ]
+  in
+  assert (List.length requests = 1);
+  let source = pin_media_source requests in
+  assert (pin_field "source_type" source = Some "image_url");
+  assert (pin_field "url" source = Some "https://cdn.example.com/clip.mp4");
+  (* Declared Video on a .jpg URL: the video flow. A declared video cover is
+     dropped although its URL ends in .jpg. *)
+  let requests =
+    pin_post
+      ~media_info:[ pin_declared Platform_types.Video; pin_declared Platform_types.Video ]
+      ~responses:(video_responses ~content_type:"video/quicktime" @ [ pin_ok ])
+      [ "https://cdn.example.com/frame.jpg"; "https://cdn.example.com/cover.jpg" ]
+  in
+  let source = pin_media_source requests in
+  assert (pin_field "source_type" source = Some "video_id");
+  assert (pin_field "cover_image_url" source = None);
+  assert (List.exists (fun (meth, _, _, body) -> meth = "POST_MULTIPART" && body = "video/quicktime video.mov") requests);
+  (* URL-only: an extensionless cover is still dropped. *)
+  let requests =
+    pin_post ~responses:(video_responses ~content_type:"video/mp4" @ [ pin_ok ])
+      [ "https://cdn.example.com/clip.mp4"; pin_signed_cover ]
+  in
+  assert (pin_field "cover_image_url" (pin_media_source requests) = None);
+  print_endline "✓ Pinterest post_single follows media_info"
+
+let test_pinterest_media_info_refusals_and_uploads () =
+  let video_responses ~content_type = List.tl (pin_video_responses ~content_type) in
+  (* URL-only video upload: the historical "media" file name. *)
+  let requests =
+    pin_post ~responses:(video_responses ~content_type:"video/mp4" @ [ pin_ok ])
+      [ "https://cdn.example.com/clip.mp4" ]
+  in
+  assert (List.exists (fun (meth, _, _, body) -> meth = "POST_MULTIPART" && body = "video/mp4 media") requests);
+  (* A declared filename is the multipart file name. *)
+  let clip =
+    match Social_media_info.make ~kind:Platform_types.Video ~filename:"clip.webm" () with
+    | Ok info -> Some info
+    | Error _ -> failwith "valid declaration"
+  in
+  let requests =
+    pin_post ~media_info:[ clip ]
+      ~responses:(video_responses ~content_type:"video/webm" @ [ pin_ok ])
+      [ pin_signed_video ]
+  in
+  assert (List.exists (fun (meth, _, _, body) -> meth = "POST_MULTIPART" && body = "video/webm clip.webm") requests);
+  (* A declared video whose download is an error page, or an image, is a
+     validation error and nothing is uploaded. *)
+  List.iter
+    (fun content_type ->
+      setup_valid_credentials ();
+      Mock_http.set_responses (video_responses ~content_type);
+      let result = ref None in
+      Pinterest.post_single ~account_id:"test_account" ~text:"t" ~board_id:"board_123"
+        ~media_urls:[ pin_signed_video ] ~media_info:[ pin_declared Platform_types.Video ]
+        (fun outcome -> result := Some outcome);
+      (match !result with
+       | Some (Error_types.Failure (Error_types.Validation_error [ Error_types.Media_unsupported_format _ ])) -> ()
+       | _ -> failwith ("expected a validation error for " ^ content_type));
+      assert (not (List.exists (fun (meth, _, _, _) -> meth = "POST" || meth = "POST_MULTIPART")
+                     !Mock_http.requests)))
+    [ "text/html; charset=utf-8"; "image/png" ];
+  (* upload_image: the declaration names the file and fixes the type. *)
+  setup_valid_credentials ();
+  Mock_http.set_responses [
+    { status = 200; body = "img"; headers = [ ("content-type", "application/octet-stream") ] };
+    { status = 201; body = {|{"media_id":"m1"}|}; headers = [] } ];
+  Pinterest.upload_image ~access_token:"t" ~image_url:pin_signed_cover ~alt_text:None
+    ~image_info:Social_media_info.image
+    (fun (media_id, _) -> assert (media_id = "m1"))
+    (fun err -> failwith err);
+  assert (List.exists (fun (meth, _, _, body) -> meth = "POST_MULTIPART" && body = "image/jpeg image.jpg")
+            !Mock_http.requests);
+  print_endline "✓ Pinterest declared uploads: file names, refusals of contradicting or non-media downloads"
+
+let test_pinterest_media_info_length_mismatch () =
+  let expect_conflict = function
+    | Error_types.Failure (Error_types.Validation_error [ Error_types.Option_conflict _ ]) ->
+        assert (!Mock_http.requests = [])
+    | _ -> failwith "expected Option_conflict"
+  in
+  setup_valid_credentials ();
+  Pinterest.post_single ~account_id:"test_account" ~text:"t" ~media_urls:[ pin_signed_video ]
+    ~media_info:[ pin_declared Platform_types.Video; None ] expect_conflict;
+  setup_valid_credentials ();
+  Pinterest.post_thread ~account_id:"test_account" ~texts:[ "t" ]
+    ~media_urls_per_post:[ [ pin_signed_video; pin_signed_cover ] ]
+    ~media_info_per_post:[ [ pin_declared Platform_types.Video ] ] expect_conflict;
+  print_endline "✓ Pinterest media_info length mismatch is a validation error"
+
+let () =
+  test_pinterest_media_info ();
+  test_pinterest_media_info_refusals_and_uploads ();
+  test_pinterest_media_info_length_mismatch ()

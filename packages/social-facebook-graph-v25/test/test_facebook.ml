@@ -4856,3 +4856,48 @@ let () =
       | Ok _ | Error _ -> assert false);
   assert (!Mock_http.requests = []);
   print_endline "Messenger conversations and send ok"
+
+(* ---- Declared media kinds (Social_media_info) ---- *)
+
+(* Which Story edge [post_story] reached for [media_url]: the first
+   request after the media download names it. *)
+let fb_story_edge ?media_info media_url =
+  Mock_config.reset ();
+  Mock_config.set_credentials ~account_id:"test_account"
+    ~credentials:{
+      access_token = "valid_token"; refresh_token = None; expires_at = None;
+      auth_type = Bearer; scope = None;
+    };
+  Mock_config._set_page_id ~account_id:"test_account" ~page_id:"page_123";
+  Mock_http.set_responses [
+    { status = 200; body = "media_bytes"; headers = [] };
+    { status = 200; body = {|{"video_id": "v1", "post_id": "p1", "upload_url": "https://upload.example.com"}|}; headers = [] };
+  ];
+  Facebook.post_story ~account_id:"test_account" ~media_url ?media_info (fun _ -> ());
+  match List.rev !Mock_http.requests with
+  | ("GET", downloaded, _, _) :: (_, edge_url, _, _) :: _ ->
+      assert (downloaded = media_url);
+      if string_contains edge_url "/video_stories" then `Video
+      else if string_contains edge_url "/photo_stories" then `Photo
+      else failwith ("unexpected story edge " ^ edge_url)
+  | _ -> failwith "expected a download then a story request"
+
+let test_fb_story_media_info () =
+  let signed = "https://media.example.com/serve/a2V5/1712345678/c2lnbmF0dXJl" in
+  let info kind = Social_media_info.of_kind kind in
+  (* Extensionless + declared: a video story no longer becomes a photo. *)
+  assert (fb_story_edge ~media_info:(info Platform_types.Video) signed = `Video);
+  assert (fb_story_edge ~media_info:(info Platform_types.Image) signed = `Photo);
+  assert (fb_story_edge ~media_info:(info Platform_types.Gif) signed = `Photo);
+  (* Declared kind beats the extension, both ways (review item: a declared
+     image on a .mp4 URL used to fall back to the URL and post a video). *)
+  assert (fb_story_edge ~media_info:(info Platform_types.Image) "https://cdn.example.com/clip.mp4" = `Photo);
+  assert (fb_story_edge ~media_info:(info Platform_types.Gif) "https://cdn.example.com/clip.mov" = `Photo);
+  assert (fb_story_edge ~media_info:(info Platform_types.Video) "https://cdn.example.com/photo.jpg" = `Video);
+  (* URL-only: unchanged. *)
+  assert (fb_story_edge "https://cdn.example.com/clip.mp4" = `Video);
+  assert (fb_story_edge "https://cdn.example.com/photo.jpg" = `Photo);
+  assert (fb_story_edge signed = `Photo);
+  print_endline "✓ Facebook post_story follows media_info"
+
+let () = test_fb_story_media_info ()

@@ -716,6 +716,7 @@ val post_single :
   ?author_urn:string ->
   ?alt_texts:string option list ->
   ?media_kinds:media_kind option list ->  (* Image | Video | Document, by position *)
+  ?media_info:Social_media_info.t option list ->  (* the SDK-wide declaration, one per URL *)
   ?title:string ->
   ?link_preview:bool ->
   ?validate_media_before_upload:bool ->
@@ -723,7 +724,9 @@ val post_single :
   unit
 ```
 
-Pass `~media_kinds` when you know what each URL is. A missing or `None` entry is
+Pass `~media_info` (the `Social_media_info.t` every posting package takes; a
+`Gif` uploads as an image) or, for documents, `~media_kinds` when you know what
+each URL is; passing both is a validation error. A `None` entry is
 detected from the download's `Content-Type` (`video/*`, `image/*`), then from the
 URL path, ignoring the query string so presigned `...mp4?X-Amz-...` URLs work.
 Anything else is uploaded as an image. Documents are never inferred.
@@ -738,6 +741,8 @@ val post_thread :
   media_urls_per_post:string list list ->
   ?author_urn:string ->
   ?alt_texts_per_post:string list list ->
+  ?media_kinds_per_post:media_kind option list list ->
+  ?media_info_per_post:Social_media_info.t option list list ->
   (Social_core.Error_types.thread_result Social_core.Error_types.outcome -> unit) ->  (* on_result *)
   unit
 ```

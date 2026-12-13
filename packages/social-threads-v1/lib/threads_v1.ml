@@ -1281,25 +1281,28 @@ module Make_internal (Config : COORDINATED_CONFIG) (Options : OPTIONS) = struct
     &&
     (String.starts_with ~prefix:"https://" lower || String.starts_with ~prefix:"http://" lower)
 
+  (* The URL extensions Threads documents for media posts; the shared
+     table ({!Social_media_info.kind_of_extension}) restricted to them. *)
+  let threads_url_extensions =
+    [ ".gif"; ".jpg"; ".jpeg"; ".png"; ".webp"; ".mp4"; ".mov"; ".avi"; ".mpeg" ]
+
+  let media_kind_of_declared = function
+    | Platform_types.Image -> Image
+    | Platform_types.Video -> Video
+    | Platform_types.Gif -> GIF
+
+  (** The kind a URL's extension suggests, [None] when it has no
+      recognized one. URL-only callers go through this. *)
   let media_kind_of_url url =
-    let lower = String.lowercase_ascii (String.trim url) in
-    let path =
-      try Uri.path (Uri.of_string lower)
-      with _ -> lower
-    in
-    if Filename.check_suffix path ".gif"
-    then Some GIF
-    else if Filename.check_suffix path ".jpg"
-       || Filename.check_suffix path ".jpeg"
-       || Filename.check_suffix path ".png"
-       || Filename.check_suffix path ".webp"
-    then Some Image
-    else if Filename.check_suffix path ".mp4"
-            || Filename.check_suffix path ".mov"
-            || Filename.check_suffix path ".avi"
-            || Filename.check_suffix path ".mpeg"
-    then Some Video
-    else None
+    Option.map media_kind_of_declared
+      (Social_media_info.guess_kind ~extensions:threads_url_extensions url)
+
+  (** The kind to post a media item as: the declared one when the caller
+      gave one (final, the URL is not consulted), else the URL's guess. *)
+  let resolve_media_kind info url =
+    match info with
+    | Some info -> Some (media_kind_of_declared (Social_media_info.kind info))
+    | None -> media_kind_of_url url
 
   let normalize_media_url url =
     String.trim url
@@ -1316,23 +1319,29 @@ module Make_internal (Config : COORDINATED_CONFIG) (Options : OPTIONS) = struct
         let trimmed = String.trim key in
         if trimmed = "" then None else Some trimmed
 
-  let validate_media_urls ?(max_items = 1) media_urls =
+  (** First validation error for [media_urls], [None] when they are fine.
+      [media_info] follows {!Social_media_info.align}; an item with a
+      declared kind skips the extension check, which only guards the
+      URL-only guess. *)
+  let validate_media_urls ?(max_items = 1) ?(media_info = []) media_urls =
     let count = List.length media_urls in
-    if count = 0 then None
-    else if count > max_items then
-      Some (Error_types.Too_many_media { count; max = max_items })
-    else
+    match Social_media_info.align ~media_urls media_info with
+    | Error error -> Some error
+    | Ok _ when count = 0 -> None
+    | Ok _ when count > max_items ->
+        Some (Error_types.Too_many_media { count; max = max_items })
+    | Ok aligned ->
       let errors =
         List.filter_map
-          (fun url ->
+          (fun (url, info) ->
             let normalized = normalize_media_url url in
             if not (is_http_url normalized) then
               Some (Error_types.Invalid_url normalized)
             else
-              match media_kind_of_url normalized with
+              match resolve_media_kind info normalized with
               | Some _ -> None
               | None -> Some (Error_types.Media_unsupported_format normalized))
-          media_urls
+          (List.combine media_urls aligned)
       in
       match errors with
       | [] -> None
@@ -1728,6 +1737,7 @@ module Make_internal (Config : COORDINATED_CONFIG) (Options : OPTIONS) = struct
       ~user_id
       ~text
       ~media_urls
+      ?(media_info = [])
       ?alt_text
       ?reply_to_id
       ?idempotency_key
@@ -1739,7 +1749,10 @@ module Make_internal (Config : COORDINATED_CONFIG) (Options : OPTIONS) = struct
       ?(auto_publish = false)
       ?poll_options
       on_result =
-    match media_urls with
+    match Social_media_info.align ~media_urls media_info with
+    | Error error -> on_result (Error (Error_types.Validation_error [ error ]))
+    | Ok aligned_info ->
+    match List.combine media_urls aligned_info with
     | [] ->
         create_text_container
           ~access_token
@@ -1755,9 +1768,9 @@ module Make_internal (Config : COORDINATED_CONFIG) (Options : OPTIONS) = struct
           ~auto_publish
           ?poll_options
           on_result
-    | [ media_url ] ->
+    | [ (media_url, info) ] ->
         let normalized = normalize_media_url media_url in
-        (match media_kind_of_url normalized with
+        (match resolve_media_kind info normalized with
          | Some kind ->
              create_media_container
                ~access_token
@@ -1778,11 +1791,11 @@ module Make_internal (Config : COORDINATED_CONFIG) (Options : OPTIONS) = struct
                (Error
                   (Error_types.Validation_error
                      [ Error_types.Media_unsupported_format normalized ])))
-    | urls ->
+    | items ->
         on_result
           (Error
              (Error_types.Validation_error
-                [ Error_types.Too_many_media { count = List.length urls; max = 1 } ]))
+                [ Error_types.Too_many_media { count = List.length items; max = 1 } ]))
 
   let publish_container ~access_token ~user_id ~creation_id on_result =
     let body =
@@ -2000,17 +2013,27 @@ module Make_internal (Config : COORDINATED_CONFIG) (Options : OPTIONS) = struct
       ?alt_text
       on_result
 
+  (** Creates one carousel item container per element of
+      [media_urls_with_alt], in order. [media_info] is aligned with it (see
+      {!Social_media_info.align}; callers validate the length first) and
+      consumed in step. *)
   let rec create_carousel_children
       ~access_token
       ~user_id
       ~media_urls_with_alt
+      ?(media_info = [])
       ~acc
       on_result =
     match media_urls_with_alt with
     | [] -> on_result (Ok (List.rev acc))
     | (url, alt_text) :: rest ->
         let normalized = normalize_media_url url in
-        (match media_kind_of_url normalized with
+        let info, rest_info =
+          match media_info with
+          | [] -> (None, [])
+          | info :: rest_info -> (info, rest_info)
+        in
+        (match resolve_media_kind info normalized with
          | Some kind ->
              create_carousel_item_container
                ~access_token
@@ -2029,6 +2052,7 @@ module Make_internal (Config : COORDINATED_CONFIG) (Options : OPTIONS) = struct
                                ~access_token
                                ~user_id
                                ~media_urls_with_alt:rest
+                               ~media_info:rest_info
                                ~acc:(child_id :: acc)
                                on_result
                          | Error err ->
@@ -2105,9 +2129,11 @@ module Make_internal (Config : COORDINATED_CONFIG) (Options : OPTIONS) = struct
                   ~response_body:response.body)))
       (fun err -> on_result (Error (network_error err)))
 
-  let post_carousel ~account_id ~text ~media_urls ?(alt_texts=[]) ?topic_tag ?reply_control ?quoted_post_id ?location_id on_result =
+  (** [media_info] declares what each item of [media_urls] is (see
+      {!Social_media_info.align}). A declared [Gif] becomes a GIF child. *)
+  let post_carousel ~account_id ~text ~media_urls ?(alt_texts=[]) ?(media_info=[]) ?topic_tag ?reply_control ?quoted_post_id ?location_id on_result =
     let validation_errors =
-      [ validate_media_urls ~max_items:max_carousel_items media_urls;
+      [ validate_media_urls ~max_items:max_carousel_items ~media_info media_urls;
         validate_topic_tag topic_tag ]
       |> List.filter_map (fun x -> x)
     in
@@ -2137,6 +2163,7 @@ module Make_internal (Config : COORDINATED_CONFIG) (Options : OPTIONS) = struct
                     ~access_token:creds.access_token
                     ~user_id
                     ~media_urls_with_alt
+                    ~media_info
                     ~acc:[]
                     (function
                       | Error err -> on_result (Error_types.Failure err)
@@ -3159,11 +3186,17 @@ module Make_internal (Config : COORDINATED_CONFIG) (Options : OPTIONS) = struct
         search_locations ~access_token:creds.access_token ?query ?coordinates on_result)
       (fun err -> on_result (Error err))
 
+  (** Posts one Threads post. [media_info] declares what each item of
+      [media_urls] is (see {!Social_media_info.align}); a declared kind is
+      posted as is ([Gif] as [media_type=GIF]) whatever the URL looks like.
+      Without it the kind comes from the URL's extension and a URL without
+      a recognized one is refused as [Media_unsupported_format]. *)
   let post_single
       ~account_id
       ~text
       ~media_urls
       ?(alt_texts=[])
+      ?(media_info=[])
       ?idempotency_key
       ?reply_control
       ?topic_tag
@@ -3174,7 +3207,7 @@ module Make_internal (Config : COORDINATED_CONFIG) (Options : OPTIONS) = struct
       on_result =
     let validation_errors =
       [ validate_post_content ~text ~media_urls;
-        validate_media_urls media_urls;
+        validate_media_urls ~media_info media_urls;
         validate_topic_tag topic_tag ]
       |> List.filter_map (fun x -> x)
     in
@@ -3243,6 +3276,7 @@ module Make_internal (Config : COORDINATED_CONFIG) (Options : OPTIONS) = struct
                     ~user_id
                     ~text
                     ~media_urls
+                    ~media_info
                     ?alt_text
                     ?idempotency_key
                     ?reply_control
@@ -3256,11 +3290,15 @@ module Make_internal (Config : COORDINATED_CONFIG) (Options : OPTIONS) = struct
           get_user_id ~access_token:creds.access_token on_user_id)
         (fun err -> on_result (Error_types.Failure err))
 
+  (** Posts a reply chain. [media_info_per_post] declares each post's
+      media like [post_single]'s [media_info] (see
+      {!Social_media_info.align_per_post}). *)
   let post_thread
       ~account_id
       ~texts
       ~media_urls_per_post
       ?(alt_texts_per_post=[])
+      ?(media_info_per_post=[])
       ?idempotency_key
       ?reply_control
       ?topic_tag
@@ -3280,6 +3318,12 @@ module Make_internal (Config : COORDINATED_CONFIG) (Options : OPTIONS) = struct
       let extra_media_entries =
         drop (List.length texts) media_urls_per_post
       in
+      match
+        Social_media_info.align_per_post ~media_urls_per_post media_info_per_post
+      with
+      | Error error ->
+          on_result (Error_types.Failure (Error_types.Validation_error [ error ]))
+      | Ok aligned_info_per_post ->
       if extra_media_entries <> [] then
         on_result
           (Error_types.Failure
@@ -3297,6 +3341,9 @@ module Make_internal (Config : COORDINATED_CONFIG) (Options : OPTIONS) = struct
         try List.nth media_urls_per_post i
         with _ -> []
       in
+      let media_info_for_index i =
+        Option.value (List.nth_opt aligned_info_per_post i) ~default:[]
+      in
       let alt_text_for_index i =
         try
           match List.nth alt_texts_per_post i with
@@ -3310,7 +3357,9 @@ module Make_internal (Config : COORDINATED_CONFIG) (Options : OPTIONS) = struct
           |> List.mapi (fun index text ->
                  let post_errors =
                    [ validate_post_content ~text ~media_urls:(media_urls_for_index index);
-                     validate_media_urls (media_urls_for_index index) ]
+                     validate_media_urls
+                       ~media_info:(media_info_for_index index)
+                       (media_urls_for_index index) ]
                    |> List.filter_map (fun x -> x)
                  in
                  if post_errors = [] then None
@@ -3373,6 +3422,7 @@ module Make_internal (Config : COORDINATED_CONFIG) (Options : OPTIONS) = struct
                           ~user_id
                           ~text
                           ~media_urls:(media_urls_for_index index)
+                          ~media_info:(media_info_for_index index)
                           ?alt_text
                           ?reply_to_id:previous_post_id
                           ?idempotency_key:(match normalized_thread_idempotency with

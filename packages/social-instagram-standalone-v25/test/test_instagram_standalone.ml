@@ -3006,3 +3006,162 @@ let test_send_message () =
 let () =
   test_unified_conversations_page ();
   test_send_message ()
+
+(* ---- Declared media kinds (Social_media_info) ---- *)
+
+let ig_signed_url = "https://media.example.com/serve/a2V5/1712345678/c2lnbmF0dXJl"
+let ig_declared kind = Social_media_info.of_kind kind
+
+let ig_media_info_account () =
+  Mock_config.reset ();
+  Mock_config.set_credentials ~account_id:"acc"
+    ~credentials:
+      { access_token = "IGtoken"; refresh_token = None; expires_at = None;
+        auth_type = Bearer; scope = None };
+  Mock_config.set_ig_user_id ~account_id:"acc" ~ig_user_id:"1";
+  Mock_http.set_responses
+    (List.init 4 (fun i ->
+       { status = 200; headers = [];
+         body = Printf.sprintf {|{"id": "id_%d", "status_code": "FINISHED"}|} i }))
+
+(* The container-creation POST bodies, in send order. *)
+let ig_container_bodies () =
+  List.rev !Mock_http.requests
+  |> List.filter_map (fun (meth, url, _, body) ->
+         if meth = "POST" && Str.string_match (Str.regexp ".*/media$") url 0 then Some body
+         else None)
+
+let ig_first_container ~post =
+  ig_media_info_account ();
+  post ();
+  match ig_container_bodies () with
+  | body :: _ -> body
+  | [] -> failwith "no container was created"
+
+let ig_assert_image body =
+  assert (form_field body "image_url" <> None);
+  assert (form_field body "video_url" = None)
+
+let ig_assert_video body =
+  assert (form_field body "video_url" <> None);
+  assert (form_field body "image_url" = None)
+
+let ig_post_single ?media_info urls () =
+  Instagram.post_single ~account_id:"acc" ~text:"t" ~media_urls:urls ?media_info (fun _ -> ())
+
+let test_ig_media_info_post_single () =
+  (* Extensionless + declared, both kinds; URL-only would be a VIDEO. *)
+  ig_assert_image
+    (ig_first_container
+       ~post:(ig_post_single ~media_info:[ Some (ig_declared Platform_types.Image) ] [ ig_signed_url ]));
+  ig_assert_video
+    (ig_first_container
+       ~post:(ig_post_single ~media_info:[ Some (ig_declared Platform_types.Video) ] [ ig_signed_url ]));
+  (* A GIF is an image on Instagram. *)
+  ig_assert_image
+    (ig_first_container
+       ~post:(ig_post_single ~media_info:[ Some (ig_declared Platform_types.Gif) ] [ ig_signed_url ]));
+  (* Declared kind beats a contradicting extension, both ways. *)
+  ig_assert_image
+    (ig_first_container
+       ~post:(ig_post_single ~media_info:[ Some (ig_declared Platform_types.Image) ]
+                [ "https://cdn.example.com/clip.mp4" ]));
+  ig_assert_video
+    (ig_first_container
+       ~post:(ig_post_single ~media_info:[ Some (ig_declared Platform_types.Video) ]
+                [ "https://cdn.example.com/photo.jpg" ]));
+  (* URL-only: unchanged, an extensionless URL is still a VIDEO. *)
+  ig_assert_video (ig_first_container ~post:(ig_post_single [ ig_signed_url ]));
+  ig_assert_image (ig_first_container ~post:(ig_post_single [ "https://cdn.example.com/photo.jpg" ]));
+  print_endline "PASS Instagram post_single follows media_info"
+
+let test_ig_media_info_carousel () =
+  ig_media_info_account ();
+  Mock_http.set_responses
+    (List.init 6 (fun i ->
+       { status = 200; headers = [];
+         body = Printf.sprintf {|{"id": "id_%d", "status_code": "FINISHED"}|} i }));
+  Instagram.post_single ~account_id:"acc" ~text:"t"
+    ~media_urls:[ "https://cdn.example.com/clip.mp4"; ig_signed_url; ig_signed_url ]
+    ~media_info:[ Some (ig_declared Platform_types.Image); Some (ig_declared Platform_types.Video); None ]
+    (fun _ -> ());
+  (match ig_container_bodies () with
+   | child_1 :: child_2 :: child_3 :: _ ->
+       ig_assert_image child_1;
+       assert (form_field child_1 "is_carousel_item" = Some "true");
+       ig_assert_video child_2;
+       (* [None]: the URL guess, which defaults an extensionless URL to video. *)
+       ig_assert_video child_3
+   | _ -> failwith "expected three carousel children");
+  print_endline "PASS Instagram carousel children follow media_info"
+
+let test_ig_media_info_story_and_reel () =
+  let story ?media_info url () =
+    Instagram.post_story ~account_id:"acc" ~media_url:url ?media_info (fun _ -> ())
+  in
+  ig_assert_image
+    (ig_first_container ~post:(story ~media_info:(ig_declared Platform_types.Image) ig_signed_url));
+  ig_assert_video
+    (ig_first_container ~post:(story ~media_info:(ig_declared Platform_types.Video) ig_signed_url));
+  ig_assert_image
+    (ig_first_container
+       ~post:(story ~media_info:(ig_declared Platform_types.Image) "https://cdn.example.com/clip.mp4"));
+  ig_assert_video
+    (ig_first_container
+       ~post:(story ~media_info:(ig_declared Platform_types.Video) "https://cdn.example.com/photo.jpg"));
+  (* URL-only stories: an extensionless URL stays a video story. *)
+  ig_assert_video (ig_first_container ~post:(story ig_signed_url));
+  (* Reels: a declared video on an image-looking URL is accepted... *)
+  let reel_body =
+    ig_first_container ~post:(fun () ->
+      Instagram.post_reel ~account_id:"acc" ~text:"r" ~video_url:"https://cdn.example.com/frame.jpg"
+        ~video_info:(ig_declared Platform_types.Video) (fun _ -> ()))
+  in
+  assert (form_field reel_body "media_type" = Some "REELS");
+  (* ...and a declared image is refused before any request. *)
+  ig_media_info_account ();
+  Instagram.post_reel ~account_id:"acc" ~text:"r" ~video_url:"https://cdn.example.com/clip.mp4"
+    ~video_info:(ig_declared Platform_types.Image)
+    (function
+      | Error_types.Failure (Error_types.Validation_error [ Error_types.Media_unsupported_format _ ]) -> ()
+      | _ -> failwith "a declared image must not be posted as a Reel");
+  assert (!Mock_http.requests = []);
+  print_endline "PASS Instagram stories and reels follow the declared kind"
+
+let test_ig_media_info_length_mismatch () =
+  let expect_conflict label = function
+    | Error_types.Failure (Error_types.Validation_error [ Error_types.Option_conflict _ ]) ->
+        assert (!Mock_http.requests = [])
+    | _ -> failwith (label ^ ": expected Option_conflict")
+  in
+  ig_media_info_account ();
+  Instagram.post_single ~account_id:"acc" ~text:"t" ~media_urls:[ ig_signed_url ]
+    ~media_info:[ Some (ig_declared Platform_types.Image); None ]
+    (expect_conflict "more entries");
+  ig_media_info_account ();
+  Instagram.post_single ~account_id:"acc" ~text:"t" ~media_urls:[ ig_signed_url; ig_signed_url ]
+    ~media_info:[ Some (ig_declared Platform_types.Image) ]
+    (expect_conflict "fewer entries");
+  ig_media_info_account ();
+  Instagram.post_thread ~account_id:"acc" ~texts:[ "a" ] ~media_urls_per_post:[ [ ig_signed_url ] ]
+    ~media_info_per_post:[ [ None ]; [ None ] ]
+    (expect_conflict "more posts");
+  print_endline "PASS Instagram media_info length mismatch is a validation error"
+
+let test_ig_media_info_thread () =
+  let body =
+    ig_first_container ~post:(fun () ->
+      Instagram.post_thread ~account_id:"acc" ~texts:[ "a" ]
+        ~media_urls_per_post:[ [ ig_signed_url ] ]
+        ~media_info_per_post:[ [ Some (ig_declared Platform_types.Image) ] ]
+        (fun _ -> ()))
+  in
+  ig_assert_image body;
+  print_endline "PASS Instagram post_thread forwards media_info_per_post"
+
+let () =
+  test_ig_media_info_post_single ();
+  test_ig_media_info_carousel ();
+  test_ig_media_info_story_and_reel ();
+  test_ig_media_info_length_mismatch ();
+  test_ig_media_info_thread ()

@@ -1263,6 +1263,25 @@ module Make_coordinated (Config : COORDINATED_CONFIG) = struct
     with Not_found ->
       if String.length trimmed = 0 then default_name else trimmed
 
+  (** The MIME type to request a lease and upload with. A declared [info]
+      decides through {!Social_media_info.upload_mime_type}, which refuses
+      a download that contradicts the declaration or is not media at all
+      (an error page); without one the download's [Content-Type] is used
+      as is and checked by the caller, as before. *)
+  let lease_mime_type info ~downloaded =
+    match info with
+    | Some info -> Social_media_info.upload_mime_type ~detected:(Some downloaded) info
+    | None -> Ok downloaded
+
+  (** The lease [filepath]. A declared [info] decides: its filename, else
+      [stem] with the extension of [mime_type]. Only URL-only callers get
+      the URL's last path segment, as before; with a declaration a signed
+      URL's signature segment never becomes the file name. *)
+  let lease_filename info ~url ~mime_type ~stem ~default_name =
+    match info with
+    | Some info -> Social_media_info.upload_filename ~stem ~mime_type info
+    | None -> infer_filename_from_url url default_name
+
   let uploaded_media_url lease =
     match List.assoc_opt "key" lease.upload_fields with
     | Some key when String.length key > 0 ->
@@ -1305,9 +1324,16 @@ module Make_coordinated (Config : COORDINATED_CONFIG) = struct
           })))
       (fun err -> on_result (Error_types.Failure (Error_types.Internal_error err)))
 
-  (** Submit a native video post by uploading media then posting kind=video *)
+  (** Submit a native video post by uploading media then posting kind=video.
+
+      [video_info] declares the video and [thumbnail_info] the poster at
+      [thumbnail_url] (see {!Social_media_info}). A declaration supplies the
+      upload lease's file name and MIME type instead of the URL's last path
+      segment and the download's [Content-Type]. A [video_info] that is not
+      a [Video] is refused before any request; a [thumbnail_info] that is a
+      [Video] drops the poster. *)
   let submit_video_post ~account_id ~subreddit ~title ~video_url
-      ?thumbnail_url ?flair_id ?flair_text ?(nsfw=false) ?(spoiler=false) () on_result =
+      ?video_info ?thumbnail_url ?thumbnail_info ?flair_id ?flair_text ?(nsfw=false) ?(spoiler=false) () on_result =
     let submit_video_request ~access_token ~posted_video_url ?video_poster_url () =
       let api_url = api_base ^ "/api/submit" in
       let base_params = [
@@ -1362,17 +1388,23 @@ module Make_coordinated (Config : COORDINATED_CONFIG) = struct
     in
 
     let upload_thumbnail_if_any on_success =
-      match thumbnail_url with
-      | None -> on_success None
-      | Some poster_url when String.length poster_url = 0 -> on_success None
-      | Some poster_url ->
+      match thumbnail_url, Option.map Social_media_info.kind thumbnail_info with
+      | None, _ -> on_success None
+      | Some poster_url, _ when String.length poster_url = 0 -> on_success None
+      | Some _, Some Platform_types.Video -> on_success None
+      | Some poster_url, (Some (Platform_types.Image | Platform_types.Gif) | None) ->
           download_media_url ~url:poster_url
             (fun poster_dl_outcome ->
               match poster_dl_outcome with
               | Error_types.Failure _ -> on_success None
               | Error_types.Partial_success _ ->
                   on_success None
-              | Error_types.Success (poster_content, poster_mimetype) ->
+              | Error_types.Success (poster_content, downloaded_mimetype) ->
+                  (* The poster is optional: one the declaration cannot vouch
+                     for is skipped, as an undeclared non-image one always was. *)
+                  match lease_mime_type thumbnail_info ~downloaded:downloaded_mimetype with
+                  | Error _ -> on_success None
+                  | Ok poster_mimetype ->
                   if not (String.starts_with ~prefix:"image/" poster_mimetype) then
                     on_success None
                   else
@@ -1388,7 +1420,10 @@ module Make_coordinated (Config : COORDINATED_CONFIG) = struct
                     match validate_media ~media:poster_media with
                     | Error _ -> on_success None
                     | Ok () ->
-                        let poster_filename = infer_filename_from_url poster_url "poster.jpg" in
+                        let poster_filename =
+                          lease_filename thumbnail_info ~url:poster_url
+                            ~mime_type:poster_mimetype ~stem:"poster" ~default_name:"poster.jpg"
+                        in
                         get_media_upload_lease ~account_id ~filename:poster_filename ~mimetype:poster_mimetype
                           (fun poster_lease_outcome ->
                             match poster_lease_outcome with
@@ -1410,8 +1445,18 @@ module Make_coordinated (Config : COORDINATED_CONFIG) = struct
                                         on_success (Some (uploaded_media_url poster_lease)))))
     in
 
+    let declared_non_video =
+      match Option.map Social_media_info.kind video_info with
+      | Some (Platform_types.Image | Platform_types.Gif) -> true
+      | Some Platform_types.Video | None -> false
+    in
     match validate_post ~title ~media_count:1 () with
     | Error errs -> on_result (Error_types.Failure (Error_types.Validation_error errs))
+    | Ok () when declared_non_video ->
+        on_result (Error_types.Failure (Error_types.Validation_error [
+          Error_types.Media_unsupported_format
+            "submit_video_post: video_info declares an image, not a video"
+        ]))
     | Ok () ->
         ensure_valid_token ~account_id
           (fun access_token ->
@@ -1421,7 +1466,11 @@ module Make_coordinated (Config : COORDINATED_CONFIG) = struct
                 | Error_types.Failure err -> on_result (Error_types.Failure err)
                 | Error_types.Partial_success _ ->
                     on_result (Error_types.Failure (Error_types.Internal_error "Unexpected partial success while downloading video"))
-                | Error_types.Success (video_content, video_mimetype) ->
+                | Error_types.Success (video_content, downloaded_mimetype) ->
+                    match lease_mime_type video_info ~downloaded:downloaded_mimetype with
+                    | Error error ->
+                        on_result (Error_types.Failure (Error_types.Validation_error [ error ]))
+                    | Ok video_mimetype ->
                     if not (String.starts_with ~prefix:"video/" video_mimetype) then
                       on_result (Error_types.Failure (Error_types.Validation_error [
                         Error_types.Media_unsupported_format video_mimetype
@@ -1439,7 +1488,10 @@ module Make_coordinated (Config : COORDINATED_CONFIG) = struct
                       match validate_media ~media:video_media with
                       | Error errs -> on_result (Error_types.Failure (Error_types.Validation_error errs))
                       | Ok () ->
-                          let video_filename = infer_filename_from_url video_url "video.mp4" in
+                          let video_filename =
+                            lease_filename video_info ~url:video_url
+                              ~mime_type:video_mimetype ~stem:"video" ~default_name:"video.mp4"
+                          in
                           get_media_upload_lease ~account_id ~filename:video_filename ~mimetype:video_mimetype
                             (fun lease_outcome ->
                               match lease_outcome with
@@ -1602,24 +1654,9 @@ module Make_coordinated (Config : COORDINATED_CONFIG) = struct
               (fun err -> on_result (Error_types.Failure (Error_types.Internal_error err))))
           (fun err -> on_result (Error_types.Failure err))
   
-  (** Unified post_single function matching other platform APIs
-      
-      This function automatically determines the post type based on parameters:
-      - If body is provided without url/media: self-post
-      - If url is provided without media: link post  
-      - If media_urls is provided: image or video post (first media URL)
-      
-      @param account_id Account identifier
-      @param subreddit Subreddit to post to (without r/ prefix)
-      @param title Post title (required, max 300 chars)
-      @param body Optional post body for self-posts
-      @param url Optional URL for link posts
-      @param media_urls Optional list of media URLs for image posts
-      @param flair_id Optional flair template ID
-      @param flair_text Optional flair text
-      @param nsfw Mark post as NSFW
-      @param spoiler Mark post as spoiler
-  *)
+  (* [string_ends_with] and [strip_url_suffixes] are no longer used here
+     (URL guessing goes through {!Social_media_info.guess_kind}); they stay
+     because they are part of the module's public surface. *)
   let string_ends_with ~suffix s =
     let s_len = String.length s in
     let suffix_len = String.length suffix in
@@ -1634,25 +1671,63 @@ module Make_coordinated (Config : COORDINATED_CONFIG) = struct
     let stop = min stop_q stop_h in
     String.sub url 0 stop
 
+  (* The URL extensions Reddit media posts accept; the shared table
+     ({!Social_media_info.kind_of_extension}) restricted to them. *)
+  let reddit_url_extensions =
+    [ ".mp4"; ".mov"; ".webm"; ".m4v"; ".avi"; ".mkv";
+      ".jpg"; ".jpeg"; ".png"; ".gif"; ".webp" ]
+
   let is_likely_video_url url =
-    let path = strip_url_suffixes url |> String.lowercase_ascii in
-    let video_exts = [".mp4"; ".mov"; ".webm"; ".m4v"; ".avi"; ".mkv"] in
-    List.exists (fun ext -> string_ends_with ~suffix:ext path) video_exts
+    match Social_media_info.guess_kind ~extensions:reddit_url_extensions url with
+    | Some Platform_types.Video -> true
+    | Some (Platform_types.Image | Platform_types.Gif) | None -> false
 
   let is_likely_image_url url =
-    let path = strip_url_suffixes url |> String.lowercase_ascii in
-    let image_exts = [".jpg"; ".jpeg"; ".png"; ".gif"; ".webp"] in
-    List.exists (fun ext -> string_ends_with ~suffix:ext path) image_exts
+    match Social_media_info.guess_kind ~extensions:reddit_url_extensions url with
+    | Some (Platform_types.Image | Platform_types.Gif) -> true
+    | Some Platform_types.Video | None -> false
 
-  let post_single ~account_id ~subreddit ~title ?body ?url ?(media_urls=[]) 
+  (** The kind of a media item: the declared one when given (final), else
+      the URL's guess, [None] when the URL does not say. *)
+  let media_kind info url =
+    match info with
+    | Some info -> Some (Social_media_info.kind info)
+    | None ->
+        if is_likely_video_url url then Some Platform_types.Video
+        else if is_likely_image_url url then Some Platform_types.Image
+        else None
+
+  (** Unified post_single function matching other platform APIs
+
+      This function automatically determines the post type based on parameters:
+      - If body is provided without url/media: self-post
+      - If url is provided without media: link post
+      - If media_urls is provided: image or video post (first media URL; for
+        a video the second URL is the poster)
+
+      @param account_id Account identifier
+      @param subreddit Subreddit to post to (without r/ prefix)
+      @param title Post title (required, max 300 chars)
+      @param body Optional post body for self-posts
+      @param url Optional URL for link posts
+      @param media_urls Optional list of media URLs for image posts
+      @param media_info What each item of [media_urls] is (see
+             {!Social_media_info.align}). A declared kind is final: a
+             declared [Video] goes through the native video upload, whose
+             lease file name and MIME type then come from the declaration
+             (never from the URL), a declared [Image] or [Gif] is posted as
+             an image link. Without it the URL's extension decides, and an
+             unknown first item tries the video upload, then an image post.
+      @param flair_id Optional flair template ID
+      @param flair_text Optional flair text
+      @param nsfw Mark post as NSFW
+      @param spoiler Mark post as spoiler
+  *)
+  let post_single ~account_id ~subreddit ~title ?body ?url ?(media_urls=[])
+      ?(media_info=[])
       ?flair_id ?flair_text ?(nsfw=false) ?(spoiler=false) () on_result =
-    let media_count = List.length media_urls in
     let submit_as_image ~image_url =
       submit_image_post ~account_id ~subreddit ~title ~image_url
-        ?flair_id ?flair_text ~nsfw ~spoiler () on_result
-    in
-    let submit_as_video ~video_url ?thumbnail_url () =
-      submit_video_post ~account_id ~subreddit ~title ~video_url ?thumbnail_url
         ?flair_id ?flair_text ~nsfw ~spoiler () on_result
     in
     let has_image_content_type_unsupported errs =
@@ -1663,39 +1738,38 @@ module Make_coordinated (Config : COORDINATED_CONFIG) = struct
         | _ -> false
       ) errs
     in
-    
+
     (* Determine post type based on parameters *)
-    if media_count > 0 then
-      (* Media post *)
-      let media_url = List.hd media_urls in
-      if is_likely_video_url media_url then
-        let thumbnail_url =
-          if media_count > 1 then
-            Some (List.nth media_urls 1)
-          else
-            None
-        in
-        submit_as_video ~video_url:media_url ?thumbnail_url ()
-      else if is_likely_image_url media_url then
-        submit_as_image ~image_url:media_url
-      else
-        (* Unknown extension: try native video flow first, fallback to image URL post
-           only when media type is explicitly non-video. *)
-        let thumbnail_url =
-          if media_count > 1 then
-            Some (List.nth media_urls 1)
-          else
-            None
-        in
+    match Social_media_info.align ~media_urls media_info with
+    | Error error -> on_result (Error_types.Failure (Error_types.Validation_error [ error ]))
+    | Ok aligned_info ->
+    match List.combine media_urls aligned_info with
+    | (media_url, info) :: rest ->
+      (* Media post. The second item, if any, is the video poster. *)
+      let thumbnail_url, thumbnail_info =
+        match rest with
+        | (poster_url, poster_info) :: _ -> (Some poster_url, poster_info)
+        | [] -> (None, None)
+      in
+      let submit_as_video ?video_info on_outcome =
         submit_video_post ~account_id ~subreddit ~title ~video_url:media_url
-          ?thumbnail_url
-          ?flair_id ?flair_text ~nsfw ~spoiler ()
-          (fun outcome ->
-            match outcome with
-            | Error_types.Failure (Error_types.Validation_error errs) when has_image_content_type_unsupported errs ->
-                submit_as_image ~image_url:media_url
-            | _ -> on_result outcome)
-    else match url with
+          ?video_info ?thumbnail_url ?thumbnail_info
+          ?flair_id ?flair_text ~nsfw ~spoiler () on_outcome
+      in
+      (match media_kind info media_url with
+       | Some Platform_types.Video -> submit_as_video ?video_info:info on_result
+       | Some (Platform_types.Image | Platform_types.Gif) -> submit_as_image ~image_url:media_url
+       | None ->
+           (* Unknown extension: try native video flow first, fallback to image URL post
+              only when media type is explicitly non-video. *)
+           submit_as_video
+             (fun outcome ->
+               match outcome with
+               | Error_types.Failure (Error_types.Validation_error errs) when has_image_content_type_unsupported errs ->
+                   submit_as_image ~image_url:media_url
+               | _ -> on_result outcome))
+    | [] ->
+    match url with
     | Some link_url when String.length link_url > 0 ->
         (* Link post *)
         submit_link_post ~account_id ~subreddit ~title ~url:link_url
@@ -1823,16 +1897,38 @@ module Make_coordinated (Config : COORDINATED_CONFIG) = struct
       @param subreddit Subreddit to post to
       @param title Post title
       @param items List of gallery items (images with optional captions)
+      @param media_info One entry per item (see {!Social_media_info.align}).
+             A declared item's upload lease file name and MIME type come
+             from the declaration instead of its URL's last path segment and
+             the download's [Content-Type]. A declared [Video] is refused
+             before any request: galleries hold images.
       @param flair_id Optional flair template ID
       @param flair_text Optional flair text
       @param nsfw Mark post as NSFW
       @param spoiler Mark post as spoiler
   *)
   let submit_gallery_post ~account_id ~subreddit ~title ~(items : gallery_item list)
+      ?(media_info=[])
       ?flair_id ?flair_text ?(nsfw=false) ?(spoiler=false) () on_result =
     let item_count = List.length items in
+    let media_urls = List.map (fun (item : gallery_item) -> item.media_url) items in
+    match Social_media_info.align ~media_urls media_info with
+    | Error error -> on_result (Error_types.Failure (Error_types.Validation_error [ error ]))
+    | Ok aligned_info ->
+    let declared_videos =
+      List.filter_map
+        (fun (url, info) ->
+          match Option.map Social_media_info.kind info with
+          | Some Platform_types.Video ->
+              Some (Error_types.Media_unsupported_format
+                      (Printf.sprintf "Reddit galleries take images; media_info declares a video: %s" url))
+          | Some (Platform_types.Image | Platform_types.Gif) | None -> None)
+        (List.combine media_urls aligned_info)
+    in
     match validate_post ~title ~media_count:item_count () with
     | Error errs -> on_result (Error_types.Failure (Error_types.Validation_error errs))
+    | Ok () when declared_videos <> [] ->
+        on_result (Error_types.Failure (Error_types.Validation_error declared_videos))
     | Ok () ->
         if item_count < 2 then
           (* Gallery posts require at least 2 images per Reddit API. *)
@@ -1910,7 +2006,7 @@ module Make_coordinated (Config : COORDINATED_CONFIG) = struct
                         else
                           on_result (Error_types.Failure (parse_api_error ~status_code:response.status ~response_body:response.body)))
                       (fun err -> on_result (Error_types.Failure (Error_types.Internal_error err)))
-                | item :: rest ->
+                | (item, info) :: rest ->
                     (* Download this image *)
                     download_media_url ~url:item.media_url
                       (fun dl_outcome ->
@@ -1921,8 +2017,16 @@ module Make_coordinated (Config : COORDINATED_CONFIG) = struct
                         | Error_types.Partial_success _ ->
                             failed := true;
                             on_result (Error_types.Failure (Error_types.Internal_error "Unexpected partial success downloading gallery image"))
-                        | Error_types.Success (content, mimetype) ->
-                            let filename = infer_filename_from_url item.media_url "image.jpg" in
+                        | Error_types.Success (content, downloaded_mimetype) ->
+                            match lease_mime_type info ~downloaded:downloaded_mimetype with
+                            | Error error ->
+                                failed := true;
+                                on_result (Error_types.Failure (Error_types.Validation_error [ error ]))
+                            | Ok mimetype ->
+                            let filename =
+                              lease_filename info ~url:item.media_url ~mime_type:mimetype
+                                ~stem:"image" ~default_name:"image.jpg"
+                            in
                             get_media_upload_lease ~account_id ~filename ~mimetype
                               (fun lease_outcome ->
                                 match lease_outcome with
@@ -1950,7 +2054,7 @@ module Make_coordinated (Config : COORDINATED_CONFIG) = struct
                                             uploaded := (lease.asset_id, item.caption, item.outbound_url) :: !uploaded;
                                             upload_items rest)))
               in
-              upload_items items)
+              upload_items (List.combine items aligned_info))
             (fun err -> on_result (Error_types.Failure err))
 
   (** {1 Multi-Subreddit Posting} *)
@@ -1966,12 +2070,14 @@ module Make_coordinated (Config : COORDINATED_CONFIG) = struct
       @param body Optional post body for self-posts
       @param url Optional URL for link posts
       @param media_urls Optional list of media URLs
+      @param media_info What each media URL is, as for {!post_single}
       @param flair_id Optional flair template ID
       @param flair_text Optional flair text
       @param nsfw Mark post as NSFW
       @param spoiler Mark post as spoiler
   *)
   let post_to_subreddits ~account_id ~subreddits ~title ?body ?url ?(media_urls=[])
+      ?(media_info=[])
       ?flair_id ?flair_text ?(nsfw=false) ?(spoiler=false) () on_result =
     let results = ref [] in
     let rec post_next remaining =
@@ -1979,7 +2085,7 @@ module Make_coordinated (Config : COORDINATED_CONFIG) = struct
       | [] ->
           on_result (Error_types.Success (List.rev !results))
       | sub :: rest ->
-          post_single ~account_id ~subreddit:sub ~title ?body ?url ~media_urls
+          post_single ~account_id ~subreddit:sub ~title ?body ?url ~media_urls ~media_info
             ?flair_id ?flair_text ~nsfw ~spoiler ()
             (fun outcome ->
               let result = match outcome with

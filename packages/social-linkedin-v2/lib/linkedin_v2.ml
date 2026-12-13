@@ -688,9 +688,12 @@ let is_organization_id id =
     LinkedIn uploads images, videos and documents through three different
     APIs, so the SDK must know what each media URL points at. Callers that
     already know (from their own media records or a MIME type) pass it to
-    {!Make_with_options.post_single} as [?media_kinds]; otherwise the kind is
-    read from the downloaded file's [Content-Type] and, failing that, from
-    the URL path. *)
+    {!Make_with_options.post_single}, either as [?media_info] (the
+    {!Social_media_info.t} every posting package of this SDK takes; a [Gif]
+    is uploaded as an image) or as [?media_kinds] with this module's own
+    variant, which alone can say [Document]. Otherwise the kind is read
+    from the downloaded file's [Content-Type] and, failing that, from the
+    URL path. *)
 
 type media_kind =
   | Image
@@ -725,10 +728,33 @@ let video_path_suffixes = [ ".mp4"; ".mov"; ".mpeg"; ".avi" ]
     presigned URL such as [https://bucket.s3.amazonaws.com/a.mp4?X-Amz-...]
     is a video. *)
 let media_kind_of_url url =
-  let path = String.lowercase_ascii (Uri.path (Uri.of_string (String.trim url))) in
-  if List.exists (fun suffix -> Filename.check_suffix path suffix) video_path_suffixes
-  then Video
-  else Image
+  match Social_media_info.guess_kind ~extensions:video_path_suffixes (String.trim url) with
+  | Some Platform_types.Video -> Video
+  | Some (Platform_types.Image | Platform_types.Gif) | None -> Image
+
+(** The LinkedIn kind for a declared {!Social_media_info.kind}: a [Gif] is
+    uploaded as an image. *)
+let media_kind_of_declared = function
+  | Platform_types.Image | Platform_types.Gif -> Image
+  | Platform_types.Video -> Video
+
+(** One declared kind (or [None]) per URL, from whichever of [media_kinds]
+    and [media_info] the caller passed. [media_kinds] keeps its historical
+    leniency (missing entries are [None], extra ones ignored); [media_info]
+    follows {!Social_media_info.align}. Passing both is an
+    [Option_conflict]: they would be two answers to one question. *)
+let declared_media_kinds ~media_urls ~media_kinds ~media_info =
+  match media_kinds, media_info with
+  | _ :: _, _ :: _ ->
+      Stdlib.Error
+        (Error_types.Option_conflict "pass either media_kinds or media_info, not both")
+  | _, [] ->
+      Stdlib.Ok (List.mapi (fun i _ -> Option.join (List.nth_opt media_kinds i)) media_urls)
+  | [], _ :: _ ->
+      Result.map
+        (List.map
+           (Option.map (fun info -> media_kind_of_declared (Social_media_info.kind info))))
+        (Social_media_info.align ~media_urls media_info)
 
 (** The kind to upload a media item as: the caller's [declared] kind if
     given, else the downloaded file's [Content-Type], else the URL path. *)
@@ -1958,10 +1984,15 @@ module Make_coordinated_with_options (Config : COORDINATED_CONFIG) (Options : OP
       @param author_urn Optional explicit author URN. When omitted, uses current person URN.
              Supported formats: urn:li:person:*, urn:li:organization:*, urn:li:organizationBrand:*
       @param alt_texts Optional alt text for each media item
-      @param media_kinds What each media item is ([Image], [Video] or [Document]),
-             by position in [media_urls]. Pass it when you know: a missing or [None]
-             entry is detected from the download's [Content-Type], then from the URL
-             path (query string ignored), defaulting to [Image].
+      @param media_info What each media item is (see {!Social_media_info.align});
+             a declared [Gif] is uploaded as an image. A [None] entry is detected
+             like an item without any declaration.
+      @param media_kinds The same with this module's {!media_kind} ([Image], [Video]
+             or [Document]), by position in [media_urls]; use it for documents.
+             A missing or [None] entry is detected from the download's
+             [Content-Type], then from the URL path (query string ignored),
+             defaulting to [Image]. Passing both [media_info] and [media_kinds]
+             is a validation error.
       @param title Optional article title. Only used when text contains a URL and no media
              is attached (LinkedIn article payload). Falls back to the first line of text
              truncated to 200 chars when omitted.
@@ -1974,8 +2005,11 @@ module Make_coordinated_with_options (Config : COORDINATED_CONFIG) (Options : OP
              Default: false
       @param on_result Callback receiving the outcome with post ID
   *)
-  let post_single ~account_id ~text ~media_urls ?author_urn ?(alt_texts=[]) ?(media_kinds=[]) ?title ?(link_preview=true) ?(validate_media_before_upload=false) on_result =
+  let post_single ~account_id ~text ~media_urls ?author_urn ?(alt_texts=[]) ?(media_kinds=[]) ?(media_info=[]) ?title ?(link_preview=true) ?(validate_media_before_upload=false) on_result =
     (* Validate before making any API calls *)
+    match declared_media_kinds ~media_urls ~media_kinds ~media_info with
+    | Stdlib.Error error -> on_result (Error_types.Failure (Error_types.Validation_error [ error ]))
+    | Stdlib.Ok declared_kinds ->
     let media_count = List.length media_urls in
     let author_validation =
       match author_urn with
@@ -2022,8 +2056,8 @@ module Make_coordinated_with_options (Config : COORDINATED_CONFIG) (Options : OP
                 let nth_or_none items i = Option.join (List.nth_opt items i) in
                 let urls_with_alt =
                   List.mapi
-                    (fun i url -> (url, nth_or_none media_kinds i, nth_or_none alt_texts i))
-                    media_urls
+                    (fun i (url, declared_kind) -> (url, declared_kind, nth_or_none alt_texts i))
+                    (List.combine media_urls declared_kinds)
                 in
 
                 upload_all_media urls_with_alt []
@@ -2170,6 +2204,9 @@ module Make_coordinated_with_options (Config : COORDINATED_CONFIG) (Options : OP
       @param media_urls_per_post Media URLs for each post
       @param author_urn Optional explicit author URN forwarded to post_single
       @param alt_texts_per_post Alt texts for each post's media
+      @param media_info_per_post Declared media for each post (see
+             {!Social_media_info.align_per_post}), forwarded to post_single as
+             [?media_info]
       @param media_kinds_per_post Media kinds for each post's media, forwarded to
              post_single as [?media_kinds]
       @param title Optional article title forwarded to post_single (used only when the
@@ -2178,8 +2215,11 @@ module Make_coordinated_with_options (Config : COORDINATED_CONFIG) (Options : OP
       @param validate_media_before_upload When true, validates media after download. Default: false
       @param on_result Callback receiving the outcome with thread_result
   *)
-  let post_thread ~account_id ~texts ~media_urls_per_post ?author_urn ?(alt_texts_per_post=[]) ?(media_kinds_per_post=[]) ?title ?link_preview ?(validate_media_before_upload=false) on_result =
+  let post_thread ~account_id ~texts ~media_urls_per_post ?author_urn ?(alt_texts_per_post=[]) ?(media_kinds_per_post=[]) ?(media_info_per_post=[]) ?title ?link_preview ?(validate_media_before_upload=false) on_result =
     let media_counts = List.map List.length media_urls_per_post in
+    match Social_media_info.align_per_post ~media_urls_per_post media_info_per_post with
+    | Stdlib.Error error -> on_result (Error_types.Failure (Error_types.Validation_error [ error ]))
+    | Stdlib.Ok aligned_info_per_post ->
     match validate_thread ~texts ~media_counts () with
     | Error errs ->
         on_result (Error_types.Failure (Error_types.Validation_error errs))
@@ -2189,7 +2229,15 @@ module Make_coordinated_with_options (Config : COORDINATED_CONFIG) (Options : OP
         let first_media = first_or_empty media_urls_per_post in
         let first_alt_texts = first_or_empty alt_texts_per_post in
         let first_media_kinds = first_or_empty media_kinds_per_post in
-        post_single ~account_id ~text:first_text ~media_urls:first_media ?author_urn ~alt_texts:first_alt_texts ~media_kinds:first_media_kinds ?title ?link_preview ~validate_media_before_upload
+        (* Only an explicit declaration is forwarded, so that a thread given
+           media_kinds_per_post alone does not trip post_single's
+           both-given check with a list of [None]s. *)
+        let first_media_info =
+          match media_info_per_post with
+          | [] -> []
+          | _ :: _ -> first_or_empty aligned_info_per_post
+        in
+        post_single ~account_id ~text:first_text ~media_urls:first_media ?author_urn ~alt_texts:first_alt_texts ~media_kinds:first_media_kinds ~media_info:first_media_info ?title ?link_preview ~validate_media_before_upload
           (fun outcome ->
             match outcome with
             | Error_types.Success post_id ->

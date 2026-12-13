@@ -1,4 +1,5 @@
 # Unreleased
+- `post_single ?media_info` and `post_thread ?media_info_per_post` take `Social_media_info.t` declarations, the spelling every posting package of this SDK uses (a `Gif` uploads as an image). `?media_kinds` stays for documents; passing both is an `Option_conflict` validation error, as is a `media_info` list whose length differs from the URLs (`media_kinds` keeps its lenient length handling). New `media_kind_of_declared` and `declared_media_kinds`. `media_kind_of_url` reads the shared social-core extension table with identical results. New optional arguments are source-compatible for direct calls, but code that ascribes the provider module to an exact signature, or passes these functions as first-class values of an exact type, must be updated.
 - `CONFIG` inherits the social-core change: `encrypt` / `decrypt` are no longer required members (no SDK operation called them). Configurations that still define them keep compiling.
 
 

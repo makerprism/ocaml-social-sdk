@@ -2239,30 +2239,48 @@ module Make_internal (Config : COORDINATED_CONFIG)
         attempt_post true page_access_token)
       (fun err -> on_result (Error_types.Failure err))
   
-  (** Detect media type from URL extension *)
+  (* The video extensions Facebook Stories recognize from a URL; the
+     shared table ({!Social_media_info.kind_of_extension}) restricted to
+     them. *)
+  let story_video_url_extensions = [ ".mp4"; ".mov"; ".avi" ]
+
+  (** Detect media type from URL extension: ["VIDEO"] for a story video
+      extension, otherwise (unknown and missing extensions included)
+      ["IMAGE"]. *)
   let detect_media_type url =
-    match Content_validator.url_file_extension url with
-    | ".mp4" | ".mov" | ".avi" -> "VIDEO"
-    | _ -> "IMAGE"
-  
-  (** Post story to Facebook Page (auto-detect media type)
-      
-      Automatically detects whether the media is an image or video based on
-      the file extension and posts it as a Facebook Page Story.
-      
+    match Social_media_info.guess_kind ~extensions:story_video_url_extensions url with
+    | Some Platform_types.Video -> "VIDEO"
+    | Some (Platform_types.Image | Platform_types.Gif) | None -> "IMAGE"
+
+  (** Post story to Facebook Page
+
+      Posts [media_url] as a photo or video Page Story. [media_info]
+      declares which ([Video] is a video story, [Image] and [Gif] are photo
+      stories) and is final. Without it the kind comes from the URL's
+      extension and anything but a video extension, including no
+      extension, is posted as a photo story; an extensionless video needs a
+      declared [Video].
+
       @param account_id Internal account identifier
       @param media_url Publicly accessible URL of the image or video
+      @param media_info What the media is (see {!Social_media_info})
       @param on_result Continuation receiving outcome with story ID
   *)
-  let post_story ~account_id ~media_url on_result =
-    let media_type = detect_media_type media_url in
-    match media_type with
-    | "VIDEO" -> post_story_video ~account_id ~video_url:media_url on_result
-    | _ -> post_story_photo ~account_id ~image_url:media_url on_result
+  let post_story ~account_id ~media_url ?media_info on_result =
+    let is_video =
+      match Option.map Social_media_info.kind media_info with
+      | Some Platform_types.Video -> true
+      | Some (Platform_types.Image | Platform_types.Gif) -> false
+      | None -> detect_media_type media_url = "VIDEO"
+    in
+    if is_video then post_story_video ~account_id ~video_url:media_url on_result
+    else post_story_photo ~account_id ~image_url:media_url on_result
   
   (** Validate story media
       
-      Validates that the media URL is appropriate for Facebook Page Stories.
+      Validates that the media URL is appropriate for Facebook Page Stories,
+      from the URL alone. {!post_story} does not call it; a caller that
+      declares [?media_info] has no use for its extension check.
       
       @param media_url The URL to validate
       @return Ok () if valid, Error message otherwise

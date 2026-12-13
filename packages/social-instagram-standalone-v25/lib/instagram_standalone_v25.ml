@@ -1768,16 +1768,41 @@ module Make_coordinated_for (Choice : API_CHOICE) (Config : COORDINATED_CONFIG) 
             on_result (Error (Error_types.Network_error (Error_types.Connection_failed err)))))
       (fun err -> on_result (Error err))
 
+  (* The URL extensions Instagram accepts; the shared table
+     ({!Social_media_info.kind_of_extension}) restricted to them. AVI is in
+     the shared table but not here, and is reported as unsupported. *)
+  let instagram_url_extensions =
+    [ ".mp4"; ".mov"; ".m4v"; ".webm"; ".mpeg"; ".mkv";
+      ".jpg"; ".jpeg"; ".png"; ".gif"; ".webp" ]
+
   (** Media type detection from URL.
       Recognizes common image and video extensions. URLs without a recognized
       extension (e.g. presigned S3 URLs with no extension) return `Unknown so
       callers that already know the media type can proceed. *)
   let classify_media_url url =
-    match Content_validator.url_file_extension url with
-    | ".mp4" | ".mov" | ".m4v" | ".webm" | ".mpeg" | ".mkv" -> `Video
-    | ".jpg" | ".jpeg" | ".png" | ".gif" | ".webp" -> `Image
-    | ".avi" -> `Unsupported ".avi"
-    | _ -> `Unknown
+    match Social_media_info.extension_of_url url with
+    | Some ".avi" -> `Unsupported ".avi"
+    | Some _ | None ->
+        (match Social_media_info.guess_kind ~extensions:instagram_url_extensions url with
+         | Some Platform_types.Video -> `Video
+         | Some (Platform_types.Image | Platform_types.Gif) -> `Image
+         | None -> `Unknown)
+
+  (** {!classify_media_url}, unless the caller declared the kind: a declared
+      kind is final ([Gif] is an image on Instagram) and the URL is not
+      looked at. *)
+  let classify_media info url =
+    match Option.map Social_media_info.kind info with
+    | Some Platform_types.Video -> `Video
+    | Some (Platform_types.Image | Platform_types.Gif) -> `Image
+    | None -> classify_media_url url
+
+  (** Whether to create a VIDEO container: unknown and unsupported URLs
+      default to video, as they always have for URL-only callers. *)
+  let posts_as_video info url =
+    match classify_media info url with
+    | `Video | `Unknown | `Unsupported _ -> true
+    | `Image -> false
 
   let detect_media_type url =
     match classify_media_url url with
@@ -2101,33 +2126,38 @@ module Make_coordinated_for (Choice : API_CHOICE) (Config : COORDINATED_CONFIG) 
                   ~attempt:(attempt + 1) ~max_attempts on_success on_error))
         on_error
 
-  (** Create child containers for carousel (recursive) *)
-  let rec create_carousel_children ~ig_user_id ~access_token ~media_urls_with_alt ~index ~acc on_success on_error =
+  (** Create child containers for carousel (recursive). [media_info] is
+      aligned with [media_urls_with_alt] (see {!Social_media_info.align};
+      callers validate the length first) and consumed in step. *)
+  let rec create_carousel_children ~ig_user_id ~access_token ~media_urls_with_alt ?(media_info=[]) ~index ~acc on_success on_error =
     match media_urls_with_alt with
     | [] -> on_success (List.rev acc)
     | (url, alt_text) :: rest ->
-        let media_type = detect_media_type url in
-
-        (match media_type with
-        | "VIDEO" ->
+        let info, rest_info =
+          match media_info with
+          | [] -> (None, [])
+          | info :: rest_info -> (info, rest_info)
+        in
+        (match posts_as_video info url with
+        | true ->
             (* Create video carousel item *)
             create_video_container ~ig_user_id ~access_token ~video_url:url
               ~caption:"" ~alt_text ~media_type:"VIDEO" ~is_carousel_item:true
               (function
                 | Ok child_id ->
                     create_carousel_children ~ig_user_id ~access_token
-                      ~media_urls_with_alt:rest ~index:(index + 1) ~acc:(child_id :: acc)
-                      on_success on_error
+                      ~media_urls_with_alt:rest ~media_info:rest_info ~index:(index + 1)
+                      ~acc:(child_id :: acc) on_success on_error
                 | Error e -> on_error (Error_types.error_to_string e))
-        | _ ->
+        | false ->
             (* Create image carousel item *)
             create_image_container ~ig_user_id ~access_token ~image_url:url
               ~caption:"" ~alt_text ~is_carousel_item:true
               (function
                 | Ok child_id ->
                     create_carousel_children ~ig_user_id ~access_token
-                      ~media_urls_with_alt:rest ~index:(index + 1) ~acc:(child_id :: acc)
-                      on_success on_error
+                      ~media_urls_with_alt:rest ~media_info:rest_info ~index:(index + 1)
+                      ~acc:(child_id :: acc) on_success on_error
                 | Error e -> on_error (Error_types.error_to_string e)))
 
   (** Post to Instagram with two-step process *)
@@ -2135,10 +2165,17 @@ module Make_coordinated_for (Choice : API_CHOICE) (Config : COORDINATED_CONFIG) 
      invited account must accept before the post appears as co-authored.
      Collaborators are only applied to single image/video posts: the Graph API
      rejects the parameter on carousels ("param collaborators is not allowed"),
-     so it is ignored for multi-item posts. *)
-  let post_single ~account_id ~text ~media_urls ?(alt_texts=[]) ?(collaborators=[]) ?location_id on_result =
+     so it is ignored for multi-item posts.
+     [media_info] declares what each item of [media_urls] is (see
+     {!Social_media_info.align}). Without a declaration the kind comes from
+     the URL's extension, and a URL without a recognized one is posted as a
+     VIDEO, so an extensionless image needs a declared [Image]. *)
+  let post_single ~account_id ~text ~media_urls ?(alt_texts=[]) ?(media_info=[]) ?(collaborators=[]) ?location_id on_result =
     let media_count = List.length media_urls in
 
+    match Social_media_info.align ~media_urls media_info with
+    | Error error -> on_result (Error_types.Failure (Error_types.Validation_error [ error ]))
+    | Ok aligned_info ->
     (* Validate content first - includes media count check *)
     match validate_post ~text ~media_count () with
     | Error errs -> on_result (Error_types.Failure (Error_types.Validation_error errs))
@@ -2147,7 +2184,14 @@ module Make_coordinated_for (Choice : API_CHOICE) (Config : COORDINATED_CONFIG) 
         match validate_media ~media_urls with
         | Error errs -> on_result (Error_types.Failure (Error_types.Validation_error errs))
         | Ok () ->
-            (match validate_supported_media_urls ~media_urls with
+            (* The extension check only guards the URL guess; a declared
+               item skips it. *)
+            let undeclared_urls =
+              List.filter_map
+                (fun (url, info) -> match info with None -> Some url | Some _ -> None)
+                (List.combine media_urls aligned_info)
+            in
+            (match validate_supported_media_urls ~media_urls:undeclared_urls with
              | Error errs -> on_result (Error_types.Failure (Error_types.Validation_error errs))
              | Ok () ->
                  if media_count > 1 then
@@ -2163,7 +2207,7 @@ module Make_coordinated_for (Choice : API_CHOICE) (Config : COORDINATED_CONFIG) 
                            ) media_urls in
                            (* Step 1: Create child containers for each media item *)
                            create_carousel_children ~ig_user_id ~access_token ~media_urls_with_alt
-                             ~index:0 ~acc:[]
+                             ~media_info:aligned_info ~index:0 ~acc:[]
                              (fun children_ids ->
                                (* Step 2: Create parent carousel container.
                                   location_id is intentionally not forwarded:
@@ -2192,12 +2236,12 @@ module Make_coordinated_for (Choice : API_CHOICE) (Config : COORDINATED_CONFIG) 
                        Config.get_ig_user_id ~account_id
                          (fun ig_user_id ->
                            let media_url = List.hd media_urls in
-                           let media_type = detect_media_type media_url in
+                           let info = Option.join (List.nth_opt aligned_info 0) in
                            let alt_text = try List.nth alt_texts 0 with _ -> None in
 
                            (* Step 1: Create container based on media type *)
-                           match media_type with
-                           | "VIDEO" ->
+                           match posts_as_video info media_url with
+                           | true ->
                                create_video_container ~ig_user_id ~access_token ~video_url:media_url
                                  ~caption:text ~alt_text ~media_type:"VIDEO" ~is_carousel_item:false
                                  ~collaborators ?location_id
@@ -2210,7 +2254,7 @@ module Make_coordinated_for (Choice : API_CHOICE) (Config : COORDINATED_CONFIG) 
                                          (fun err -> on_result (Error_types.Failure
                                            (Error_types.Internal_error err)))
                                    | Error e -> on_result (Error_types.Failure e))
-                           | _ ->
+                           | false ->
                                create_image_container ~ig_user_id ~access_token ~image_url:media_url
                                  ~caption:text ~alt_text ~is_carousel_item:false
                                  ~collaborators ?location_id
@@ -3021,7 +3065,7 @@ module Make_coordinated_for (Choice : API_CHOICE) (Config : COORDINATED_CONFIG) 
       the video has no sound track (error 2207082) and the video's own
       volume was not already 0, the Reel is retried once with
       [video_volume = 0]: a silent video loses nothing by being muted. *)
-  let post_reel ~account_id ~text ~video_url ?(alt_text=None) ?(share_to_feed=None) ?(cover_url=None) ?(thumb_offset=None) ?(audio_name=None) ?(collaborators=[]) ?location_id ?audio on_result =
+  let post_reel ~account_id ~text ~video_url ?video_info ?(alt_text=None) ?(share_to_feed=None) ?(cover_url=None) ?(thumb_offset=None) ?(audio_name=None) ?(collaborators=[]) ?location_id ?audio on_result =
     (* Validate caption *)
     match validate_post ~text ~media_count:1 () with
     | Error errs -> on_result (Error_types.Failure (Error_types.Validation_error errs))
@@ -3029,10 +3073,11 @@ module Make_coordinated_for (Choice : API_CHOICE) (Config : COORDINATED_CONFIG) 
         (match validate_media ~media_urls:[video_url] with
          | Error errs -> on_result (Error_types.Failure (Error_types.Validation_error errs))
          | Ok () ->
-             (* Reject only if URL is clearly an image. Unknown extensions
-                (e.g. presigned S3 URLs) are accepted because the caller
-                already validated the video format via MIME type. *)
-             match classify_media_url video_url, api, audio with
+             (* Reject only if the media is clearly an image: declared as
+                one in [video_info], or with an image extension. Unknown
+                extensions (e.g. presigned S3 URLs) are accepted because the
+                caller already validated the video format via MIME type. *)
+             match classify_media video_info video_url, api, audio with
              | `Image, _, _ ->
                  on_result (Error_types.Failure (Error_types.Validation_error [Error_types.Media_unsupported_format "Instagram Reels require a video, not an image"]))
              | `Unsupported ext, _, _ ->
@@ -3220,13 +3265,16 @@ module Make_coordinated_for (Choice : API_CHOICE) (Config : COORDINATED_CONFIG) 
             (Error_types.Internal_error err))))
       (fun err -> on_result (Error_types.Failure err))
 
-  (** Post story to Instagram (auto-detect media type) *)
-  let post_story ~account_id ~media_url ?alt_text ?user_tags on_result =
+  (** Post story to Instagram. [media_info] declares what the media is
+      ([Gif] is an image here); without it the kind comes from the URL's
+      extension and a URL without a recognized one is posted as a video
+      story, so an extensionless image needs a declared [Image]. *)
+  let post_story ~account_id ~media_url ?media_info ?alt_text ?user_tags on_result =
     let url_lower = String.lowercase_ascii media_url in
     if not (String.starts_with ~prefix:"http://" url_lower || String.starts_with ~prefix:"https://" url_lower) then
       on_result (Error_types.Failure (Error_types.Validation_error [Error_types.Invalid_url media_url]))
     else
-      match classify_media_url media_url with
+      match classify_media media_info media_url with
       | `Video -> post_story_video ~account_id ~video_url:media_url ?alt_text ?user_tags on_result
       | `Image -> post_story_image ~account_id ~image_url:media_url ?alt_text ?user_tags on_result
       | `Unsupported ext ->
@@ -3236,7 +3284,9 @@ module Make_coordinated_for (Choice : API_CHOICE) (Config : COORDINATED_CONFIG) 
              always have recognizable extensions (.jpg/.png) *)
           post_story_video ~account_id ~video_url:media_url ?alt_text ?user_tags on_result
 
-  (** Validate story media *)
+  (** Validate story media from its URL alone. {!post_story} does not
+      call it; a caller that declares [?media_info] has no use for its
+      extension check. *)
   let validate_story ~media_url =
     let url_lower = String.lowercase_ascii media_url in
     if not (String.starts_with ~prefix:"http://" url_lower || String.starts_with ~prefix:"https://" url_lower) then
@@ -3247,16 +3297,21 @@ module Make_coordinated_for (Choice : API_CHOICE) (Config : COORDINATED_CONFIG) 
       | `Unsupported ext -> Error (Printf.sprintf "Unsupported media format '%s'" ext)
 
   (** Post thread (Instagram doesn't support threads, posts only first item with warning) *)
-  let post_thread ~account_id ~texts ~media_urls_per_post ?(alt_texts_per_post=[]) on_result =
+  let post_thread ~account_id ~texts ~media_urls_per_post ?(alt_texts_per_post=[]) ?(media_info_per_post=[]) on_result =
+    match Social_media_info.align_per_post ~media_urls_per_post media_info_per_post with
+    | Error error -> on_result (Error_types.Failure (Error_types.Validation_error [ error ]))
+    | Ok aligned_info_per_post ->
     if List.length texts = 0 then
       on_result (Error_types.Failure (Error_types.Validation_error [Error_types.Thread_empty]))
     else
       let first_text = List.hd texts in
       let first_media = if List.length media_urls_per_post > 0 then List.hd media_urls_per_post else [] in
       let first_alt_texts = if List.length alt_texts_per_post > 0 then List.hd alt_texts_per_post else [] in
+      let first_media_info = match aligned_info_per_post with first :: _ -> first | [] -> [] in
       let total_posts = List.length texts in
 
       post_single ~account_id ~text:first_text ~media_urls:first_media ~alt_texts:first_alt_texts
+        ~media_info:first_media_info
         (fun outcome ->
           match outcome with
           | Error_types.Success post_id ->

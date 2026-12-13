@@ -6750,3 +6750,89 @@ let test_coordinated_refresh () =
   assert ((List.assoc "account" !Mock_config.credentials_store).Social_core.refresh_token = Some "rotated-refresh")
 
 let () = test_coordinated_refresh ()
+
+(* ---- Declared media kinds (Social_media_info) ---- *)
+
+(* Which upload API the first media item went to. *)
+let li_upload_api ?media_kinds ?media_info media_url =
+  Mock_config.reset ();
+  set_valid_linkedin_credentials ();
+  Mock_http.set_responses [
+    { status = 200; body = "bytes"; headers = [ ("Content-Type", "application/octet-stream") ] };
+  ];
+  LinkedIn.post_single ~account_id:"test_account" ~text:"t" ~media_urls:[ media_url ]
+    ~author_urn:"urn:li:organization:2414183" ?media_kinds ?media_info (fun _ -> ());
+  match List.rev !Mock_http.requests with
+  | ("GET", downloaded, _, _) :: (_, upload_url, _, _) :: _ ->
+      assert (downloaded = media_url);
+      if string_contains upload_url "/rest/videos" then `Video
+      else if string_contains upload_url "/rest/images" then `Image
+      else failwith ("unexpected upload " ^ upload_url)
+  | _ -> failwith "expected a download then an upload initialization"
+
+let test_linkedin_media_info () =
+  let signed = "https://media.example.com/serve/a2V5/1712345678/c2ln" in
+  let info kind = Some (Social_media_info.of_kind kind) in
+  assert (li_upload_api ~media_info:[ info Platform_types.Video ] signed = `Video);
+  assert (li_upload_api ~media_info:[ info Platform_types.Image ] "https://cdn.example.com/clip.mp4" = `Image);
+  assert (li_upload_api ~media_info:[ info Platform_types.Gif ] "https://cdn.example.com/clip.mp4" = `Image);
+  assert (li_upload_api ~media_info:[ info Platform_types.Video ] "https://cdn.example.com/photo.jpg" = `Video);
+  (* URL-only and the legacy media_kinds: unchanged. *)
+  assert (li_upload_api "https://cdn.example.com/clip.mp4" = `Video);
+  assert (li_upload_api signed = `Image);
+  assert (li_upload_api ~media_kinds:[ Some Video ] signed = `Video);
+  let expect_conflict = function
+    | Error_types.Failure (Error_types.Validation_error [ Error_types.Option_conflict _ ]) ->
+        assert (!Mock_http.requests = [])
+    | _ -> failwith "expected Option_conflict before any request"
+  in
+  Mock_config.reset ();
+  set_valid_linkedin_credentials ();
+  LinkedIn.post_single ~account_id:"test_account" ~text:"t" ~media_urls:[ signed ]
+    ~media_kinds:[ Some Video ] ~media_info:[ info Platform_types.Video ] expect_conflict;
+  Mock_config.reset ();
+  set_valid_linkedin_credentials ();
+  LinkedIn.post_single ~account_id:"test_account" ~text:"t" ~media_urls:[ signed ]
+    ~media_info:[ info Platform_types.Video; None ] expect_conflict;
+  Mock_config.reset ();
+  set_valid_linkedin_credentials ();
+  LinkedIn.post_thread ~account_id:"test_account" ~texts:[ "t" ] ~media_urls_per_post:[ [ signed ] ]
+    ~media_info_per_post:[ [] ; [] ] expect_conflict;
+  print_endline "✓ LinkedIn media_info decides the upload API"
+
+(* Which upload API post_thread's first media item went to. *)
+let li_thread_upload_api ?media_kinds_per_post ?media_info_per_post media_url =
+  Mock_config.reset ();
+  set_valid_linkedin_credentials ();
+  Mock_http.set_responses [
+    { status = 200; body = "bytes"; headers = [ ("Content-Type", "application/octet-stream") ] };
+  ];
+  LinkedIn.post_thread ~account_id:"test_account" ~texts:[ "one"; "two" ]
+    ~media_urls_per_post:[ [ media_url ]; [] ] ~author_urn:"urn:li:organization:2414183"
+    ?media_kinds_per_post ?media_info_per_post (fun _ -> ());
+  match List.rev !Mock_http.requests with
+  | ("GET", downloaded, _, _) :: (_, upload_url, _, _) :: _ ->
+      assert (downloaded = media_url);
+      if string_contains upload_url "/rest/videos" then `Video
+      else if string_contains upload_url "/rest/images" then `Image
+      else failwith ("unexpected upload " ^ upload_url)
+  | _ -> failwith "expected a download then an upload initialization"
+
+let test_linkedin_thread_media_info () =
+  let signed = "https://media.example.com/serve/a2V5/1712345678/c2ln" in
+  (* media_info_per_post reaches the first post. *)
+  assert (li_thread_upload_api ~media_info_per_post:[ [ Some Social_media_info.video ]; [] ] signed
+          = `Video);
+  assert (li_thread_upload_api
+            ~media_info_per_post:[ [ Some Social_media_info.image ]; [] ]
+            "https://cdn.example.com/clip.mp4"
+          = `Image);
+  (* media_kinds_per_post alone still works and does not trip post_single's
+     both-given check. *)
+  assert (li_thread_upload_api ~media_kinds_per_post:[ [ Some Video ]; [] ] signed = `Video);
+  (* Neither: the URL guess. *)
+  assert (li_thread_upload_api signed = `Image);
+  print_endline "✓ LinkedIn post_thread forwards media_info_per_post and media_kinds_per_post"
+
+let () = test_linkedin_media_info ()
+let () = test_linkedin_thread_media_info ()

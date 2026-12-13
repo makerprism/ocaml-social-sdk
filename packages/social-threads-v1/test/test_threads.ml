@@ -6123,3 +6123,158 @@ let () =
         = Some Social_threads_v1.Posts.list_fields)
   | [] | _ :: _ -> failwith "expected one GET");
   print_endline "user posts listing defaults to Posts.list_fields ok"
+
+(* ---- Declared media kinds (Social_media_info) ---- *)
+
+let media_info_signed_url = "https://media.example.com/serve/a2V5/1712345678/c2lnbmF0dXJl"
+
+let media_info_reset responses =
+  Mock_config.reset ();
+  Mock_config.credentials_store :=
+    [
+      ( "acct-1",
+        {
+          access_token = "access-xyz";
+          refresh_token = None;
+          expires_at = None;
+          auth_type = Bearer;
+          scope = None;
+        } );
+    ];
+  Mock_http.set_responses
+    (List.map (fun body -> { status = 200; headers = []; body }) responses)
+
+let single_post_responses =
+  [ "{\"id\":\"user-1\"}"; "{\"id\":\"container-1\"}"; "{\"id\":\"post-1\"}" ]
+
+let declared kind = Some (Social_media_info.of_kind kind)
+
+(* Posts one media item and returns the container-creation body. *)
+let threads_single_create_body ?media_info url =
+  media_info_reset single_post_responses;
+  let body = ref None in
+  Threads.post_single ~account_id:"acct-1" ~text:"t" ~media_urls:[ url ] ?media_info
+    (function
+      | Error_types.Success _ ->
+          (match List.rev !Mock_http.requests with
+           | [ _; (_, _, _, create_body); _ ] -> body := Some create_body
+           | _ -> failwith "expected me, create, publish")
+      | Error_types.Failure err -> failwith (Error_types.error_to_string err)
+      | Error_types.Partial_success _ -> failwith "unexpected partial success");
+  Option.get !body
+
+let assert_image body =
+  assert (string_contains body "media_type=IMAGE");
+  assert (string_contains body "image_url=");
+  assert (not (string_contains body "video_url="))
+
+let assert_video body =
+  assert (string_contains body "media_type=VIDEO");
+  assert (string_contains body "video_url=");
+  assert (not (string_contains body "image_url="))
+
+let test_media_info_single () =
+  (* Extensionless URL + declared kind. *)
+  assert_image
+    (threads_single_create_body ~media_info:[ declared Platform_types.Image ] media_info_signed_url);
+  assert_video
+    (threads_single_create_body ~media_info:[ declared Platform_types.Video ] media_info_signed_url);
+  let gif = threads_single_create_body ~media_info:[ declared Platform_types.Gif ] media_info_signed_url in
+  assert (string_contains gif "media_type=GIF");
+  (* The declared kind beats a contradicting extension, both ways. *)
+  assert_image
+    (threads_single_create_body ~media_info:[ declared Platform_types.Image ]
+       "https://cdn.example.com/clip.mp4");
+  assert_video
+    (threads_single_create_body ~media_info:[ declared Platform_types.Video ]
+       "https://cdn.example.com/photo.jpg");
+  (* A [None] entry, and no media_info at all, keep the URL guess. *)
+  assert_video (threads_single_create_body ~media_info:[ None ] "https://cdn.example.com/clip.mp4");
+  assert_image (threads_single_create_body "https://cdn.example.com/photo.jpg");
+  print_endline "ok: threads media_info decides the container media_type"
+
+let expect_option_conflict ~label = function
+  | Error_types.Failure (Error_types.Validation_error [ Error_types.Option_conflict _ ]) ->
+      assert (!Mock_http.requests = []);
+      print_endline ("ok: " ^ label)
+  | Error_types.Failure err -> failwith (label ^ ": " ^ Error_types.error_to_string err)
+  | Error_types.Success _ | Error_types.Partial_success _ -> failwith (label ^ ": expected error")
+
+let test_media_info_length_mismatch () =
+  media_info_reset single_post_responses;
+  Threads.post_single ~account_id:"acct-1" ~text:"t" ~media_urls:[ media_info_signed_url ]
+    ~media_info:[ declared Platform_types.Image; declared Platform_types.Video ]
+    (expect_option_conflict ~label:"threads post_single: more media_info than URLs");
+  media_info_reset single_post_responses;
+  Threads.post_carousel ~account_id:"acct-1" ~text:"t"
+    ~media_urls:[ media_info_signed_url; media_info_signed_url ]
+    ~media_info:[ declared Platform_types.Image ]
+    (expect_option_conflict ~label:"threads post_carousel: fewer media_info than URLs");
+  media_info_reset single_post_responses;
+  Threads.post_thread ~account_id:"acct-1" ~texts:[ "a"; "b" ]
+    ~media_urls_per_post:[ [ media_info_signed_url ]; [] ]
+    ~media_info_per_post:[ [ declared Platform_types.Image ]; [ declared Platform_types.Image ] ]
+    (expect_option_conflict ~label:"threads post_thread: media_info for a post without media")
+
+let test_media_info_url_only_extensionless_rejected () =
+  media_info_reset single_post_responses;
+  Threads.post_single ~account_id:"acct-1" ~text:"t" ~media_urls:[ media_info_signed_url ]
+    (function
+      | Error_types.Failure
+          (Error_types.Validation_error [ Error_types.Media_unsupported_format _ ]) ->
+          assert (!Mock_http.requests = []);
+          print_endline "ok: threads URL-only extensionless media still refused"
+      | Error_types.Failure err -> failwith (Error_types.error_to_string err)
+      | Error_types.Success _ | Error_types.Partial_success _ -> failwith "expected refusal")
+
+let test_media_info_carousel () =
+  media_info_reset
+    [
+      "{\"id\":\"user-1\"}";
+      "{\"id\":\"child-1\"}"; "{\"status\":\"FINISHED\"}";
+      "{\"id\":\"child-2\"}"; "{\"status\":\"FINISHED\"}";
+      "{\"id\":\"carousel-1\"}"; "{\"status\":\"FINISHED\"}";
+      "{\"id\":\"post-1\"}";
+    ];
+  Threads.post_carousel ~account_id:"acct-1" ~text:"t"
+    ~media_urls:[ "https://cdn.example.com/clip.mp4"; media_info_signed_url ]
+    ~media_info:[ declared Platform_types.Image; declared Platform_types.Video ]
+    (function
+      | Error_types.Success _ ->
+          (match List.rev !Mock_http.requests with
+           | [ _; (_, _, _, child_1); _; (_, _, _, child_2); _; _; _; _ ] ->
+               assert_image child_1;
+               assert (string_contains child_1 "is_carousel_item=true");
+               assert_video child_2
+           | _ -> failwith "unexpected carousel request sequence");
+          print_endline "ok: threads carousel children follow media_info"
+      | Error_types.Failure err -> failwith (Error_types.error_to_string err)
+      | Error_types.Partial_success _ -> failwith "unexpected partial success")
+
+let test_media_info_thread () =
+  media_info_reset
+    [
+      "{\"id\":\"user-1\"}";
+      "{\"id\":\"container-1\"}"; "{\"id\":\"post-1\"}";
+      "{\"id\":\"container-2\"}"; "{\"id\":\"post-2\"}";
+    ];
+  Threads.post_thread ~account_id:"acct-1" ~texts:[ "one"; "two" ]
+    ~media_urls_per_post:[ [ media_info_signed_url ]; [ "https://cdn.example.com/photo.jpg" ] ]
+    ~media_info_per_post:[ [ declared Platform_types.Video ]; [ None ] ]
+    (function
+      | Error_types.Success _ ->
+          (match List.rev !Mock_http.requests with
+           | [ _; (_, _, _, create_1); _; (_, _, _, create_2); _ ] ->
+               assert_video create_1;
+               assert_image create_2
+           | _ -> failwith "unexpected thread request sequence");
+          print_endline "ok: threads post_thread follows media_info_per_post"
+      | Error_types.Failure err -> failwith (Error_types.error_to_string err)
+      | Error_types.Partial_success _ -> failwith "unexpected partial success")
+
+let () =
+  test_media_info_single ();
+  test_media_info_length_mismatch ();
+  test_media_info_url_only_extensionless_rejected ();
+  test_media_info_carousel ();
+  test_media_info_thread ()

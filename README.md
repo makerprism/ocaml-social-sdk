@@ -138,6 +138,74 @@ let () = Reddit.submit_self_post
     | _ -> ())
 ```
 
+### Declaring what a media URL is
+
+Threads v1, Instagram standalone v25, Facebook Graph v25 Stories, Pinterest v5,
+Reddit v1 and LinkedIn v2 must know whether a media URL is an image or a video
+before they build the request.
+Without help they guess from the URL's file extension, and the guess fails
+for URLs that have none: signed media-proxy URLs such as
+`https://media.example.com/serve/<key>/<expires>/<sig>`, CDN links,
+query-string URLs. If you know what each item is, say so with a
+`Social_media_info.t` (social-core). A declared kind is final: the URL is not
+consulted to choose image or video.
+
+Every affected posting function takes it under the same name, next to the URL
+it describes:
+
+| URL parameter | Declaration |
+| --- | --- |
+| `~media_urls` | `?media_info : Social_media_info.t option list`, one entry per URL (`None` = guess that one from its URL) |
+| `~media_urls_per_post` | `?media_info_per_post : Social_media_info.t option list list`, one list per post |
+| `~media_url` / `~video_url` / `?thumbnail_url` | `?media_info` / `?video_info` / `?thumbnail_info : Social_media_info.t` |
+
+A non-empty list with a different length than its URLs is an
+`Option_conflict` validation error, returned before any request. Omitting the
+parameter keeps the URL-only behaviour, with one edge case: Pinterest and Reddit
+now read the extension of the URL's last path segment only, so a host-only URL
+such as `https://cdn.mp4` no longer counts as a video. The deprecated v21
+packages (Facebook Graph v21, Instagram Graph v21, Instagram standalone v21) take
+no declaration and still guess from the extension.
+
+```ocaml
+let video = Social_media_info.video   (* also: image, gif, of_kind *)
+let image = Social_media_info.image
+
+(* Threads: media_type=VIDEO for the first child, IMAGE for the second *)
+Threads.post_carousel ~account_id ~text:"Our weekend"
+  ~media_urls:[ signed_clip_url; signed_photo_url ]
+  ~media_info:[ Some video; Some image ]
+  on_result
+
+(* Facebook: a video Story although the URL has no extension *)
+Facebook.post_story ~account_id ~media_url:signed_clip_url ~media_info:video on_result
+
+(* Reddit: the upload lease is named clip.mov / video/quicktime instead of
+   the URL's signature segment. make returns a validation error for a MIME
+   type that contradicts the kind. *)
+let clip =
+  Result.get_ok
+    (Social_media_info.make ~kind:Platform_types.Video
+       ~mime_type:"video/quicktime" ~filename:"clip.mov" ())
+
+Reddit.post_single ~account_id ~subreddit:"ocaml" ~title:"Demo"
+  ~media_urls:[ signed_clip_url ] ~media_info:[ Some clip ] () on_result
+```
+
+Where the SDK downloads and re-uploads the bytes (Reddit, Pinterest), a
+declaration stands in for a download served as `application/octet-stream`, but
+a download that is the other kind of media, or no media at all (an HTML or JSON
+error page), is refused with a validation error instead of being uploaded.
+
+`Platform_types.Gif` is posted as `media_type=GIF` on Threads and as an image
+everywhere else. LinkedIn also keeps its own `?media_kinds` (with `Document`);
+pass one or the other, not both. For callers that only have a URL,
+`Social_media_info.guess_kind` reads the one extension table the providers
+share and returns `None` rather than a default when the URL does not say.
+
+Bluesky, Mastodon, X and YouTube take no declaration: they decide from the
+downloaded file's `Content-Type`, so a media proxy must send an accurate one.
+
 ### Reading provider error codes
 
 Every package returns `Error_types.error`. When a failure has no more specific

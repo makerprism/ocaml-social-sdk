@@ -5,6 +5,7 @@
  (modules
   social_core
   social_reply_media
+  social_media_info
   social_credential_outcome
   social_public_host
   analytics_types

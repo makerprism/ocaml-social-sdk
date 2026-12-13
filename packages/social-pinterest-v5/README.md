@@ -99,6 +99,7 @@ Note: `post_single` resolves the first available board automatically; if the acc
 - `post_single` uses first media URL as primary media. If first URL resolves to video content-type, video flow is used.
 - If a second media URL is present and is image-like, it is used as `cover_image_url`; non-image thumbnail candidates are ignored.
 - Unknown file extensions are resolved by content-type sniffing from downloaded media.
+- `post_single ?media_info` (`Social_media_info.t`, one per URL) declares what each item is, so an extensionless video and an extensionless cover post as declared (see the root README, "Declaring what a media URL is").
 - Video processing is asynchronous; posting waits for processing completion and fails with structured errors on timeout/failure.
 
 ## Video Flow Details

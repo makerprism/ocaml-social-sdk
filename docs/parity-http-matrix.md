@@ -44,6 +44,7 @@ Known subtle bug traps:
 - Comment `from` is optional: Meta omits other people's profile fields without Business Asset User Profile Access. `filter=stream` is flat; `parent{id}` places replies, which Facebook shows two levels deep.
 - Multi-photo publish requires indexed `attached_media[0..n]`; flat/unindexed payloads are rejected.
 - Posting may require page-token recovery from user-token context; auth failures and rate-limit failures are handled differently.
+- `post_story` picks `photo_stories` vs `video_stories` from the URL extension (`mp4/mov/avi` is video, anything else, including no extension, a photo). `post_story ?media_info` (`Social_media_info.t`) declares it instead and is final in both directions.
 
 ## Instagram
 
@@ -84,7 +85,7 @@ Known subtle bug traps:
 - `follower_count` (insight) is a per-day change; `followers_count` (profile field) is the total. They are typed apart in `social-instagram-standalone-v25` (`Insights.follower_change` vs `Insights.account_counts`), and `follower_count` normalizes to `Follows`, not `Followers`.
 - Media metrics differ per `media_product_type`: stories have no `likes`/`comments`/`saved`, reels no `follows`/`profile_visits`; one unsupported metric fails the whole call.
 - Container-based publishing must poll status before `media_publish` for video/reel/carousel flows.
-- URL media-type detection is extension-driven (`mp4/mov` vs image extensions), so unsupported URLs fail preflight.
+- URL media-type detection is extension-driven (`mp4/mov` vs image extensions), so unsupported URLs fail preflight, and an extensionless URL becomes a `VIDEO` container (regular posts, carousel children, Stories). `post_single ?media_info`, `post_thread ?media_info_per_post`, `post_story ?media_info` and `post_reel ?video_info` (`Social_media_info.t`) declare the kind instead; a declared kind decides `image_url` vs `video_url` and skips the extension preflight. Length mismatches are `Option_conflict` before any request.
 
 ## Threads
 
@@ -110,6 +111,7 @@ Known subtle bug traps:
 - For publish endpoints, `access_token` is part of form/query contract (not Authorization header).
 - OAuth inputs are strict-trim validated (state/code/redirect/client values with surrounding whitespace are rejected).
 - Thread posting includes idempotency/reply-control forwarding; extra media entries fail validation early.
+- The container's `media_type` (`IMAGE`/`VIDEO`/`GIF`) comes from the URL extension, and an extensionless URL fails preflight as `Media_unsupported_format`. `post_single`/`post_carousel ?media_info` and `post_thread ?media_info_per_post` (`Social_media_info.t`, one entry per URL) declare it, carousel children included; a length mismatch is `Option_conflict` before any request.
 - Reply pages: Meta returns `paging.cursors.after` on the last page too; stop on a missing `paging.next` (`Social_meta_graph_paging.next_after`), not on a missing cursor.
 - Hosts: `threads.net`, `www.threads.net` and `threads.com` authorize URLs all 301 to `https://www.threads.com/oauth/authorize` (checked 2026-11-17); the SDK keeps `threads.net`. `graph.threads.net` and `graph.threads.com` both serve the API; the SDK keeps `graph.threads.net`.
 
@@ -130,6 +132,7 @@ Known subtle bug traps:
 - OAuth token exchange uses Basic Auth header; putting client credentials only in body is non-parity.
 - Pin creation always needs resolved `board_id`; publish flow is multi-step even for single-image posts.
 - Unknown media extensions fall back to video-first detection logic and may pivot to image based on content type.
+- `post_single ?media_info` (`Social_media_info.t`, one per URL) declares the first item (image pin from its URL, or the video upload) and the second (kept as `cover_image_url` when declared an image, without the cover download; dropped when declared a video). For a declared video (and `upload_image ?image_info`) the upload's file part `Content-Type` is the declared MIME type, else a fitting download type, else (download `application/octet-stream`, `binary/*` or missing) `video/mp4` / `image/jpeg`; its filename is the declared one, else `video`/`image` plus the type's extension (URL-only: `media` / `image.jpg` as before). A download of the other media family or a non-media type is a validation error and nothing is uploaded.
 
 ## LinkedIn
 
@@ -153,7 +156,7 @@ Known subtle bug traps:
 - OAuth redirect URI must exactly match configured `LINKEDIN_REDIRECT_URI` when configured.
 - Account analytics currently targets organization/entity finder statistics endpoints and aggregates metrics from two requests.
 - Video upload URLs carry their own byte ranges; a file over 4 MiB has several. `finalizeUpload` needs every part's `ETag` (quotes stripped) in instruction order, or the video stays `WAITING_UPLOAD`.
-- Media kind comes from the caller (`?media_kinds`), then the download's `Content-Type`, then the URL path. The query string is ignored, so presigned `...mp4?X-Amz-...` URLs are videos.
+- Media kind comes from the caller (`?media_info` with `Social_media_info.t`, or `?media_kinds` with LinkedIn's own variant for documents; not both), then the download's `Content-Type`, then the URL path. The query string is ignored, so presigned `...mp4?X-Amz-...` URLs are videos.
 
 ## TikTok
 
@@ -278,6 +281,8 @@ rejected cached JWTs, and preserves XRPC `RateLimit-Reset` retry delays.
 
 Mastodon `reply_to_status_exact`: `POST /api/v1/statuses`, exact status text, `in_reply_to_id`, visibility, Bearer auth and Idempotency-Key; parses the created Status entity. No target-author GET or automatic mention.
 Reddit token-only reads: `GET /subreddits/mine/moderator` (limit/after Listing), `GET /r/{subreddit}/api/link_flair_v2` (template array), and `GET /r/{subreddit}/about` (subreddit wrapper). All send Bearer auth and the configured per-app User-Agent.
+
+Reddit media upload lease: `POST /api/media/asset.json` with form `filepath`, `mimetype`, then the multipart S3 upload with the same MIME type. URL-only, `filepath` is the media URL's last path segment and `mimetype` the download's `Content-Type`. With a `Social_media_info.t` declaration (`post_single`/`post_to_subreddits ?media_info`, `submit_video_post ?video_info ?thumbnail_info`, `submit_gallery_post ?media_info`) `filepath` is the declared filename, else `video`/`poster`/`image` plus the extension the shared table pairs with the MIME type (no extension for a type it does not know), and `mimetype` the declared one, else a download type that fits the declared kind, else (download missing, `application/octet-stream` or `binary/*`) `video/mp4` / `image/jpeg` / `image/gif`; a signed URL's signature segment never becomes the file name. A download of the other media family or of a non-media type (`text/html`, `application/json`) is a validation error for the video and gallery images, and skips an optional poster.
 
 
 Token-based post listings: Instagram standalone v25 `GET /{ig-user-id}/media` and Threads `GET /{threads-user-id}/threads` accept selected fields and shared Meta cursor/URL positions. Typed items retain raw JSON. Threads cursor-only pages synthesize a next URL until an empty page; Instagram follows returned next URLs.

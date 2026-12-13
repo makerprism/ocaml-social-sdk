@@ -523,6 +523,11 @@ module Make_coordinated (Config : COORDINATED_CONFIG) = struct
   let max_title_length = 100
   let max_video_size_bytes = 2 * 1024 * 1024 * 1024
   let non_video_content_type_error_prefix = "non_video_content_type:"
+
+  (* Prefix of an upload error raised because a [Social_media_info]
+     declaration refused the download (see {!declared_upload}); posting
+     functions turn it back into a validation error. *)
+  let declared_media_error_prefix = "declared_media_refused:"
   
   (** {1 Validation Functions} *)
   
@@ -1078,17 +1083,46 @@ module Make_coordinated (Config : COORDINATED_CONFIG) = struct
           on_result (Error (parse_api_error ~status_code:response.status ~response_body:response.body)))
       (fun err -> on_result (Error (Error_types.Network_error (Error_types.Connection_failed err))))
 
-  (** Upload image to Pinterest with optional alt text *)
-  let upload_image ~access_token ~image_url ~alt_text ?(validate_before_upload=false) on_success on_error =
+  (** The content type and file name to upload a download with. A declared
+      [info] decides through {!Social_media_info.upload_mime_type} and
+      {!Social_media_info.upload_filename}, and may refuse the download
+      (contradicting or non-media content); without one, the detected type
+      and the historical [default_filename]. *)
+  let declared_upload ?info ~detected ~stem ~default_filename () =
+    match info with
+    | None -> Stdlib.Ok (detected, default_filename)
+    | Some info ->
+        (match Social_media_info.upload_mime_type ~detected:(Some detected) info with
+         | Stdlib.Ok mime_type ->
+             Stdlib.Ok (mime_type, Social_media_info.upload_filename ~stem ~mime_type info)
+         | Stdlib.Error (Error_types.Media_unsupported_format reason) ->
+             Stdlib.Error (declared_media_error_prefix ^ reason)
+         | Stdlib.Error error ->
+             (* Not produced by upload_mime_type today; kept readable. *)
+             Stdlib.Error
+               (declared_media_error_prefix ^ Error_types.validation_error_to_string error))
+
+  (** Upload image to Pinterest with optional alt text. [image_info]
+      declares the image: the upload's content type and file name come
+      from {!declared_upload} instead of the download's [Content-Type] and
+      ["image.jpg"], and a contradicting or non-media download is
+      refused. *)
+  let upload_image ~access_token ~image_url ~alt_text ?image_info ?(validate_before_upload=false) on_success on_error =
     (* Download image first *)
     Config.Http.get ~headers:[] image_url
       (fun image_response ->
         if image_response.status >= 200 && image_response.status < 300 then
-          let content_type =
+          let detected_content_type =
             List.assoc_opt "content-type" image_response.headers
             |> Option.value ~default:"application/octet-stream"
             |> normalize_content_type
           in
+          match
+            declared_upload ?info:image_info ~detected:detected_content_type ~stem:"image"
+              ~default_filename:"image.jpg" ()
+          with
+          | Stdlib.Error refusal -> on_error refusal
+          | Stdlib.Ok (content_type, filename) ->
           if not (String.starts_with ~prefix:"image/" content_type) then
             on_error (Printf.sprintf "Unsupported media content-type: %s" content_type)
           else
@@ -1119,7 +1153,7 @@ module Make_coordinated (Config : COORDINATED_CONFIG) = struct
           (* Create multipart form data *)
           let parts = [{
             name = "file";
-            filename = Some "image.jpg";
+            filename = Some filename;
             content_type = Some content_type;
             content = image_response.body;
           }] in
@@ -1184,13 +1218,13 @@ module Make_coordinated (Config : COORDINATED_CONFIG) = struct
           on_error (Printf.sprintf "Media registration error (%d): %s" response.status response.body))
       on_error
 
-  let upload_registered_media ~upload_url ~upload_parameters ~media_content ~content_type on_success on_error =
+  let upload_registered_media ~upload_url ~upload_parameters ~media_content ~content_type ?(filename="media") on_success on_error =
     let parameter_parts = List.map (fun (name, value) ->
       { name; filename = None; content_type = None; content = value }
     ) upload_parameters in
     let file_part = {
       name = "file";
-      filename = Some "media";
+      filename = Some filename;
       content_type = Some content_type;
       content = media_content;
     } in
@@ -1259,15 +1293,39 @@ module Make_coordinated (Config : COORDINATED_CONFIG) = struct
               on_result None)
           (fun _ -> on_result None)
 
-  let upload_video ~access_token ~video_url ?thumbnail_url ?(validate_before_upload=false) on_success on_error =
+  (** The cover to attach: a declared [thumbnail_info] is final (an image
+      or GIF is used as is, a video is dropped) and skips the download;
+      without it the URL is fetched and kept only if it serves [image/*]. *)
+  let resolve_declared_thumbnail_url ?thumbnail_info thumbnail_url on_result =
+    match Option.map Social_media_info.kind thumbnail_info, thumbnail_url with
+    | _, None -> on_result None
+    | Some (Platform_types.Image | Platform_types.Gif), Some url ->
+        on_result (if String.length url = 0 then None else Some url)
+    | Some Platform_types.Video, Some _ -> on_result None
+    | None, Some _ -> resolve_thumbnail_url thumbnail_url on_result
+
+  (** Downloads [video_url], registers and uploads it, then resolves the
+      cover. [video_info] declares the video: the upload's content type and
+      file name come from {!declared_upload} (a download served as
+      [application/octet-stream] is uploaded as the declared type; one
+      that is an image or not media at all is refused), and a declared
+      kind other than [Video] is refused. [thumbnail_info] declares the
+      cover at [thumbnail_url]. *)
+  let upload_video ~access_token ~video_url ?video_info ?thumbnail_url ?thumbnail_info ?(validate_before_upload=false) on_success on_error =
     Config.Http.get ~headers:[] video_url
       (fun video_response ->
         if video_response.status >= 200 && video_response.status < 300 then
-          let content_type =
+          let detected_content_type =
             List.assoc_opt "content-type" video_response.headers
             |> Option.value ~default:"application/octet-stream"
             |> normalize_content_type
           in
+          match
+            declared_upload ?info:video_info ~detected:detected_content_type ~stem:"video"
+              ~default_filename:"media" ()
+          with
+          | Stdlib.Error refusal -> on_error refusal
+          | Stdlib.Ok (content_type, filename) ->
           if not (String.starts_with ~prefix:"video/" content_type) then
             on_error (non_video_content_type_error_prefix ^ content_type)
           else
@@ -1296,11 +1354,11 @@ module Make_coordinated (Config : COORDINATED_CONFIG) = struct
                        ~upload_url:upload.upload_url
                         ~upload_parameters:upload.upload_parameters
                        ~media_content:video_response.body
-                       ~content_type
+                       ~content_type ~filename
                        (fun () ->
                          wait_for_media_ready ~access_token ~media_id:upload.media_id ~attempts_left:30
                            (fun () ->
-                             resolve_thumbnail_url thumbnail_url
+                             resolve_declared_thumbnail_url ?thumbnail_info thumbnail_url
                                (fun resolved_thumbnail_url ->
                                  on_success (upload.media_id, resolved_thumbnail_url)))
                            on_error)
@@ -1310,12 +1368,9 @@ module Make_coordinated (Config : COORDINATED_CONFIG) = struct
           on_error (Printf.sprintf "Failed to download video (%d)" video_response.status))
       on_error
   
-  (** Post to Pinterest
-      
-      @param validate_media_before_upload When true, validates image file size after 
-             download but before upload. Pinterest limit: 20MB.
-             Default: false
-  *)
+  (* [string_ends_with] and [strip_url_suffixes] are no longer used here
+     (URL guessing goes through {!Social_media_info.guess_kind}); they stay
+     because they are part of the module's public surface. *)
   let string_ends_with ~suffix s =
     let s_len = String.length s in
     let suffix_len = String.length suffix in
@@ -1330,15 +1385,31 @@ module Make_coordinated (Config : COORDINATED_CONFIG) = struct
     let stop = min stop_q stop_h in
     String.sub url 0 stop
 
+  (* The URL extensions Pinterest accepts; the shared table
+     ({!Social_media_info.kind_of_extension}) restricted to them. *)
+  let pinterest_url_extensions =
+    [ ".mp4"; ".mov"; ".webm"; ".m4v"; ".avi"; ".mkv";
+      ".jpg"; ".jpeg"; ".png"; ".gif"; ".webp" ]
+
   let is_likely_video_url url =
-    let path = strip_url_suffixes url |> String.lowercase_ascii in
-    let video_exts = [".mp4"; ".mov"; ".webm"; ".m4v"; ".avi"; ".mkv"] in
-    List.exists (fun ext -> string_ends_with ~suffix:ext path) video_exts
+    match Social_media_info.guess_kind ~extensions:pinterest_url_extensions url with
+    | Some Platform_types.Video -> true
+    | Some (Platform_types.Image | Platform_types.Gif) | None -> false
 
   let is_likely_image_url url =
-    let path = strip_url_suffixes url |> String.lowercase_ascii in
-    let image_exts = [".jpg"; ".jpeg"; ".png"; ".gif"; ".webp"] in
-    List.exists (fun ext -> string_ends_with ~suffix:ext path) image_exts
+    match Social_media_info.guess_kind ~extensions:pinterest_url_extensions url with
+    | Some (Platform_types.Image | Platform_types.Gif) -> true
+    | Some Platform_types.Video | None -> false
+
+  (** The kind of a pin media item: the declared one when given (final),
+      else the URL's guess, [None] when the URL does not say. *)
+  let media_kind info url =
+    match info with
+    | Some info -> Some (Social_media_info.kind info)
+    | None ->
+        if is_likely_video_url url then Some Platform_types.Video
+        else if is_likely_image_url url then Some Platform_types.Image
+        else None
 
   let is_image_content_type_error msg =
     let lowered = String.lowercase_ascii msg in
@@ -1359,8 +1430,38 @@ module Make_coordinated (Config : COORDINATED_CONFIG) = struct
     else
       msg
 
-  let post_single ~account_id ~text ~media_urls ?(alt_texts=[]) ?(board_id="") ?(section_id="") ?(title="") ?(link="") ?(validate_media_before_upload=false) on_result =
+  (** The posting failure for a video upload error: a refused declaration
+      is a validation error, anything else an internal one. *)
+  let video_upload_failure msg =
+    if String.starts_with ~prefix:declared_media_error_prefix msg then
+      let prefix_len = String.length declared_media_error_prefix in
+      Error_types.Validation_error
+        [ Error_types.Media_unsupported_format
+            (String.sub msg prefix_len (String.length msg - prefix_len)) ]
+    else Error_types.Internal_error (format_video_upload_error msg)
+
+  (** Post to Pinterest
+
+      The first media item decides an image pin or a video pin; for a video
+      pin the second item, when it is an image, is the cover.
+
+      @param media_info What each item of [media_urls] is (see
+             {!Social_media_info.align}). A declared kind is final: a
+             declared [Video] is uploaded as a video, a declared [Image] or
+             [Gif] is pinned from its URL, and a declared image cover is
+             used without being downloaded first. Without it the URL's
+             extension decides; an unknown first item tries the video
+             upload, then falls back to an image pin, and an unknown cover
+             is dropped.
+      @param validate_media_before_upload When true, validates image file size after
+             download but before upload. Pinterest limit: 20MB.
+             Default: false
+  *)
+  let post_single ~account_id ~text ~media_urls ?(alt_texts=[]) ?(media_info=[]) ?(board_id="") ?(section_id="") ?(title="") ?(link="") ?(validate_media_before_upload=false) on_result =
     let media_count = List.length media_urls in
+    match Social_media_info.align ~media_urls media_info with
+    | Error error -> on_result (Error_types.Failure (Error_types.Validation_error [ error ]))
+    | Ok aligned_info ->
     match validate_post ~text ~media_count () with
     | Error errs -> on_result (Error_types.Failure (Error_types.Validation_error errs))
     | Ok () ->
@@ -1421,14 +1522,14 @@ module Make_coordinated (Config : COORDINATED_CONFIG) = struct
                     ])
                     ~alt_text_opt:alt_text
                 in
-                let post_as_video ~video_url ?thumbnail_url ?(on_video_error=None) () =
+                let post_as_video ~video_url ?video_info ?thumbnail_url ?thumbnail_info ?(on_video_error=None) () =
                   let handle_video_error err =
                     match on_video_error with
                     | Some f -> f err
                     | None ->
-                        on_result (Error_types.Failure (Error_types.Internal_error (format_video_upload_error err)))
+                        on_result (Error_types.Failure (video_upload_failure err))
                   in
-                  upload_video ~access_token ~video_url ?thumbnail_url
+                  upload_video ~access_token ~video_url ?video_info ?thumbnail_url ?thumbnail_info
                     ~validate_before_upload:validate_media_before_upload
                     (fun (media_id, thumbnail_opt) ->
                       let video_media_source =
@@ -1450,32 +1551,32 @@ module Make_coordinated (Config : COORDINATED_CONFIG) = struct
                         ~alt_text_opt:alt_text)
                     handle_video_error
                 in
-                if is_likely_video_url first_media_url then
-                  let thumbnail_url =
-                    if List.length media_urls > 1 then
-                      let candidate = List.nth media_urls 1 in
-                      if is_likely_image_url candidate then Some candidate else None
-                    else
-                      None
-                  in
-                  post_as_video ~video_url:first_media_url ?thumbnail_url ()
-                else if is_likely_image_url first_media_url then
+                let first_info = Option.join (List.nth_opt aligned_info 0) in
+                (* The second item is the video cover, kept only when it is
+                   an image (declared, or by its extension). *)
+                let thumbnail_info = Option.join (List.nth_opt aligned_info 1) in
+                let thumbnail_url =
+                  match List.nth_opt media_urls 1 with
+                  | Some candidate ->
+                      (match media_kind thumbnail_info candidate with
+                       | Some (Platform_types.Image | Platform_types.Gif) -> Some candidate
+                       | Some Platform_types.Video | None -> None)
+                  | None -> None
+                in
+                match media_kind first_info first_media_url with
+                | Some Platform_types.Video ->
+                  post_as_video ~video_url:first_media_url ?video_info:first_info
+                    ?thumbnail_url ?thumbnail_info ()
+                | Some (Platform_types.Image | Platform_types.Gif) ->
                   post_as_image ~image_url:first_media_url
-                else
-                  let thumbnail_url =
-                    if List.length media_urls > 1 then
-                      let candidate = List.nth media_urls 1 in
-                      if is_likely_image_url candidate then Some candidate else None
-                    else
-                      None
-                  in
+                | None ->
                   post_as_video ~video_url:first_media_url
-                    ?thumbnail_url
+                    ?thumbnail_url ?thumbnail_info
                     ~on_video_error:(Some (fun err ->
                       if is_image_content_type_error err then
                         post_as_image ~image_url:first_media_url
                       else
-                        on_result (Error_types.Failure (Error_types.Internal_error (format_video_upload_error err)))))
+                        on_result (Error_types.Failure (video_upload_failure err))))
                     ()
             in
             if board_id <> "" then
@@ -1488,12 +1589,15 @@ module Make_coordinated (Config : COORDINATED_CONFIG) = struct
   
   (** Post thread (Pinterest doesn't support threads, posts only first item)
       
-      @param validate_media_before_upload When true, validates image file size after 
+      @param validate_media_before_upload When true, validates image file size after
              download but before upload. Pinterest limit: 20MB.
              Default: false
   *)
-  let post_thread ~account_id ~texts ~media_urls_per_post ?(alt_texts_per_post=[]) ?(validate_media_before_upload=false) on_result =
+  let post_thread ~account_id ~texts ~media_urls_per_post ?(alt_texts_per_post=[]) ?(media_info_per_post=[]) ?(validate_media_before_upload=false) on_result =
     let media_counts = List.map List.length media_urls_per_post in
+    match Social_media_info.align_per_post ~media_urls_per_post media_info_per_post with
+    | Error error -> on_result (Error_types.Failure (Error_types.Validation_error [ error ]))
+    | Ok aligned_info_per_post ->
     match validate_thread ~texts ~media_counts () with
     | Error errs -> on_result (Error_types.Failure (Error_types.Validation_error errs))
     | Ok () ->
@@ -1501,8 +1605,10 @@ module Make_coordinated (Config : COORDINATED_CONFIG) = struct
         let first_text = List.hd texts in
         let first_media = List.hd media_urls_per_post in
         let first_alt_texts = try List.hd alt_texts_per_post with _ -> [] in
+        let first_media_info = match aligned_info_per_post with first :: _ -> first | [] -> [] in
         let total_requested = List.length texts in
         post_single ~account_id ~text:first_text ~media_urls:first_media ~alt_texts:first_alt_texts
+          ~media_info:first_media_info
           ~validate_media_before_upload
           (fun outcome ->
             match outcome with

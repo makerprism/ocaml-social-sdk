@@ -129,9 +129,10 @@ Reddit.post_single
 ### Video Caveats
 
 - Native video posting is used for video media (no image fallback for real video content).
-- `post_single` treats the first media URL as the primary video source; if a second URL is present and is image-like, it is used as `video_poster_url`.
+- `post_single` treats the first media URL as the primary video source; a second URL is downloaded as the poster and used as `video_poster_url` when it serves an `image/*` type (or is declared an image via `?media_info`); otherwise it is skipped.
 - Video limits are enforced before upload: max 1GB, max 15 minutes, `video/mp4`.
 - Unknown-extension media is content-type checked; non-image/non-video media fails with structured validation errors.
+- `post_single ?media_info` (`Social_media_info.t`, one per URL; also on `post_to_subreddits` and `submit_gallery_post`, and `submit_video_post ?video_info ?thumbnail_info`) declares each item. A declared item's upload lease takes its file name and MIME type from the declaration, never from a signed URL's last path segment (see the root README, "Declaring what a media URL is").
 - Use exactly one posting mode per `post_single` call: self (`body`), link (`url`), or media (`media_urls`).
 
 ### Subreddit Management
