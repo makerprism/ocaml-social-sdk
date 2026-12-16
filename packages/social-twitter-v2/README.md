@@ -158,6 +158,28 @@ Twitter.post_thread
     | Social_core.Error_types.Failure err ->
         Printf.printf "Error: %s\n" (Social_core.Error_types.error_to_string err))
 
+(* A thread that stopped after posting reports [failed_at_index] and ends its
+   warnings with [Thread_stopped { index; error }]. Resume in place: post the
+   remaining texts replying to the last tweet that went out. *)
+Twitter.post_thread
+  ~account_id:"my_account"
+  ~texts:["Third tweet"]
+  ~media_urls_per_post:[["url3.jpg"]]
+  ~reply_to_id:"id_of_second_tweet"
+  on_result
+
+(* Upload once, create later (media ids live about 24 hours). A create that
+   got no answer is [Network_error (Outcome_unknown _)]: the tweet may exist,
+   so check before creating it again. *)
+Twitter.upload_media_from_url ~account_id:"my_account" ~url:"url1.jpg"
+  ~alt_text:"A cat on a keyboard" ()
+  (function
+    | Social_core.Error_types.Success media_id
+    | Social_core.Error_types.Partial_success { result = media_id; _ } ->
+        Twitter.post_single_with_media_ids ~account_id:"my_account"
+          ~text:"Hello" ~media_ids:[media_id] on_result
+    | Social_core.Error_types.Failure err -> on_error err)
+
 (* Get mentions timeline *)
 Twitter.get_mentions_timeline
   ~account_id:"my_account"

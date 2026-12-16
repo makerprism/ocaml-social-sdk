@@ -1967,12 +1967,14 @@ let test_post_invalid_media_id_end_to_end_mapping () =
     ~media_ids:["invalid_media_1"]
     (fun outcome -> result := Some outcome);
 
+  (* A 400 naming the media of a request that attached ids is
+     Resource_not_found: the ids expired or are not this account's, which a
+     fresh upload fixes and retrying the same request never does. *)
   (match !result with
-   | Some (Error_types.Failure (Error_types.Api_error api)) ->
-       assert (api.status_code = 400);
-       assert (string_contains (String.lowercase_ascii api.message) "invalid media")
+   | Some (Error_types.Failure (Error_types.Resource_not_found what)) ->
+       assert (string_contains what "invalid_media_1")
    | Some (Error_types.Failure Error_types.Duplicate_content) ->
-       failwith "Expected invalid media to map to Api_error, not Duplicate_content"
+       failwith "Expected invalid media to map to Resource_not_found, not Duplicate_content"
    | Some _ -> failwith "Expected failure outcome for invalid media ID"
    | None -> failwith "No result in invalid media ID e2e test");
   assert (!invalid_media_post_calls = 1);
@@ -4504,7 +4506,7 @@ let test_video_media_category () =
 (** Test: Chunked upload initialization
     X API v2 chunked upload uses 3 phases:
     1. INIT - Initialize with total_bytes, media_type, media_category
-    2. APPEND - Upload chunks (1 MiB each to stay below X request-size limits)
+    2. APPEND - Upload chunks (4 MiB each: below X's 5 MiB request ceiling once multipart framing is added)
     3. FINALIZE - Complete and get media_id
     
     Reference: https://docs.x.com/x-api/media/quickstart/media-upload-chunked
@@ -4512,10 +4514,10 @@ let test_video_media_category () =
 let test_chunked_upload_init () =
   (* Verify chunked upload parameters *)
   let video_size = 50_000_000 in (* 50 MB video *)
-  let chunk_size = 1024 * 1024 in
+  let chunk_size = Twitter.media_upload_chunk_size_bytes in
   let expected_chunks = (video_size + chunk_size - 1) / chunk_size in
   
-  assert (expected_chunks = 48); (* 50,000,000 bytes / 1 MiB = 48 chunks *)
+  assert (expected_chunks = 12); (* 50,000,000 bytes / 4 MiB = 12 APPEND requests *)
   
   (* Verify media category for video *)
   let mime_type = "video/mp4" in
@@ -4907,16 +4909,18 @@ let test_video_processing_failed_blocks_post () =
     ~account_id:"test_account"
     ~text:"Video should fail before posting"
     ~media_urls:["https://example.com/fail.mp4"]
-    (fun outcome ->
-      match outcome with
-      | Error_types.Failure err -> result := Some (Error_types.error_to_string err)
-      | Error_types.Success tweet_id -> result := Some ("unexpected success: " ^ tweet_id)
-      | Error_types.Partial_success { result = tweet_id; _ } -> result := Some ("unexpected partial: " ^ tweet_id));
+    (fun outcome -> result := Some outcome);
 
+  (* X's processing verdict on the file is permanent: the same bytes fail
+     again on every retry, so it is a media validation error, not a
+     retryable network error. *)
   (match !result with
-   | Some msg ->
-       assert (string_contains (String.lowercase_ascii msg) "media processing failed");
+   | Some (Error_types.Failure
+       (Error_types.Validation_error [ Error_types.Media_unsupported_format msg ])) ->
+       assert (string_contains (String.lowercase_ascii msg) "codec not supported");
+       assert (string_contains msg "media_fail_1");
        assert (!video_fail_tweet_posts = 0)
+   | Some _ -> failwith "Expected Media_unsupported_format for failed processing"
    | None -> failwith "Expected processing failure result");
 
   print_endline "✓ Video failed-processing blocks posting test passed"
@@ -4982,17 +4986,15 @@ let test_video_processing_timeout_blocks_post () =
     ~account_id:"test_account"
     ~text:"Video should timeout before posting"
     ~media_urls:["https://example.com/timeout.mp4"]
-    (fun outcome ->
-      match outcome with
-      | Error_types.Failure err -> result := Some (Error_types.error_to_string err)
-      | Error_types.Success tweet_id -> result := Some ("unexpected success: " ^ tweet_id)
-      | Error_types.Partial_success { result = tweet_id; _ } -> result := Some ("unexpected partial: " ^ tweet_id));
+    (fun outcome -> result := Some outcome);
 
+  (* Still processing after every poll is no verdict on the file: a
+     retryable timeout. *)
   (match !result with
-   | Some msg ->
-       assert (string_contains (String.lowercase_ascii msg) "timeout");
-  assert (!video_timeout_status_calls >= 20);
-  assert (!video_timeout_tweet_posts = 0)
+   | Some (Error_types.Failure (Error_types.Network_error Error_types.Timeout)) ->
+       assert (!video_timeout_status_calls >= 20);
+       assert (!video_timeout_tweet_posts = 0)
+   | Some _ -> failwith "Expected Network_error Timeout for processing timeout"
    | None -> failwith "Expected processing timeout result");
 
   print_endline "✓ Video processing timeout blocks posting test passed"
@@ -5201,19 +5203,19 @@ let test_video_codec_container_failure_mapping () =
   (match !result with
    | Some (Error_types.Failure err) ->
        let msg = Error_types.error_to_string err |> String.lowercase_ascii in
-       assert (string_contains msg "media processing failed");
+       assert (string_contains msg "could not process");
        assert (string_contains msg "unsupportedformat")
    | Some _ -> failwith "Expected failure for unsupported codec/container"
    | None -> failwith "No result in codec/container failure test");
   assert (!video_codec_tweet_posts = 0);
   print_endline "✓ Video codec/container failure mapping test passed"
 
-(* Mirrors [chunk_size] in twitter_v2.ml. Named rather than inlined so that
-   changing the provider's chunk size is one edit here instead of three stale
-   literals: the expectations below were left at the old 5 MiB value when
-   e7fa865 dropped the provider to 1 MiB, and CI could not catch it because CI
-   had been failing before it reached the test step. *)
-let contract_chunk_size = 1024 * 1024
+(* The chunk size the contract pins: 4 MiB. Every APPEND is a billed
+   request, so a smaller chunk multiplies the requests per video (1 MiB cost
+   four times as many); exactly 5 MiB was answered with HTTP 413 once
+   multipart framing was added. Written out rather than read from
+   [media_upload_chunk_size_bytes] so a change to the provider fails here. *)
+let contract_chunk_size = 4 * 1024 * 1024
 
 (* Just over ten chunks, so the last APPEND is a short one. *)
 let contract_video_size = (10 * contract_chunk_size) + 1024
@@ -5349,6 +5351,7 @@ end
 module Twitter_chunked_contract = Social_twitter_v2.Make(Mock_config_chunked_contract)
 
 let test_chunked_upload_contract_init_append_finalize () =
+  assert (Twitter_chunked_contract.media_upload_chunk_size_bytes = contract_chunk_size);
   contract_seen_phases := [];
   contract_seen_segments := [];
   contract_init_total_bytes := None;
@@ -6696,3 +6699,241 @@ let () =
   test_dead_refresh_token_error_classifications ();
   test_refresh_access_token_typed_reports_dead_grant ();
   test_refresh_access_string_wrapper_keeps_message ()
+
+(* ------------------------------------------------------------------ *)
+(* Billed-request discipline: typed media failures, unknown create     *)
+(* outcomes, blank alt text, partial threads and resume.               *)
+(* ------------------------------------------------------------------ *)
+
+(* Every request the scripted client saw, as (method, url, body). *)
+let scripted_requests : (string * string * string) list ref = ref []
+
+(* The answer for a POST: [Ok response] or [Error transport_message]. *)
+let scripted_post :
+    (url:string -> body:string -> (Social_core.response, string) result) ref =
+  ref (fun ~url:_ ~body:_ -> Error "no script")
+
+let scripted_json status body =
+  Ok { Social_core.status; headers = [("content-type", "application/json")]; body }
+
+let scripted_requests_to suffix =
+  List.filter (fun (_, url, _) -> string_contains url suffix) !scripted_requests
+
+module Mock_http_scripted : Social_core.HTTP_CLIENT = struct
+  let get ?headers:_ url on_success _on_error =
+    scripted_requests := !scripted_requests @ [("GET", url, "")];
+    on_success { Social_core.status = 200; headers = [("content-type", "image/png")]; body = "png" }
+
+  let post ?headers:_ ?body url on_success on_error =
+    let body = Option.value ~default:"" body in
+    scripted_requests := !scripted_requests @ [("POST", url, body)];
+    match !scripted_post ~url ~body with
+    | Ok response -> on_success response
+    | Error message -> on_error message
+
+  let post_multipart ?headers:_ ~parts:_ url on_success _on_error =
+    scripted_requests := !scripted_requests @ [("POST", url, "")];
+    on_success { Social_core.status = 200; headers = []; body = "{}" }
+  let put ?headers:_ ?body:_ _url on_success _on_error =
+    on_success { Social_core.status = 200; headers = []; body = "{}" }
+  let delete ?headers:_ _url on_success _on_error =
+    on_success { Social_core.status = 200; headers = []; body = "{}" }
+end
+
+module Twitter_scripted = Social_twitter_v2.Make (struct
+  include Mock_config
+  module Http = Mock_http_scripted
+end)
+
+let reset_script script =
+  scripted_requests := [];
+  scripted_post := script
+
+let test_media_upload_rejection_is_permanent_and_creates_nothing () =
+  reset_script (fun ~url ~body:_ ->
+    if string_contains url "/media/upload" then
+      scripted_json 400 {|{"title":"Invalid Request","detail":"Unsupported media"}|}
+    else scripted_json 201 {|{"data":{"id":"tweet_1"}}|});
+  let result = ref None in
+  Twitter_scripted.post_single ~account_id:"a" ~text:"hi"
+    ~media_urls:["https://example.com/a.png"] (fun o -> result := Some o);
+  (match !result with
+   | Some (Error_types.Failure (Error_types.Api_error { status_code = 400; _ } as err)) ->
+       (* Not a network error: no retry would upload the same file again. *)
+       assert (Error_types.classify_error err = Error_types.Permanent_failure)
+   | _ -> failwith "upload 400 must be a typed Api_error 400");
+  assert (scripted_requests_to "/tweets" = []);
+  print_endline "✓ Media upload 4xx is a permanent typed error and creates no tweet"
+
+let test_media_upload_429_stays_rate_limited () =
+  reset_script (fun ~url ~body:_ ->
+    if string_contains url "/media/upload" then scripted_json 429 {|{"title":"Too Many Requests"}|}
+    else scripted_json 201 {|{"data":{"id":"tweet_1"}}|});
+  let result = ref None in
+  Twitter_scripted.post_single ~account_id:"a" ~text:"hi"
+    ~media_urls:["https://example.com/a.png"] (fun o -> result := Some o);
+  (match !result with
+   | Some (Error_types.Failure (Error_types.Rate_limited _)) -> ()
+   | _ -> failwith "upload 429 must stay Rate_limited");
+  print_endline "✓ Media upload 429 stays Rate_limited"
+
+let test_tweet_create_transport_failure_is_outcome_unknown () =
+  reset_script (fun ~url ~body:_ ->
+    if string_contains url "/tweets" then Error "Request timed out after 30s"
+    else scripted_json 200 "{}");
+  let result = ref None in
+  Twitter_scripted.post_single_with_media_ids ~account_id:"a" ~text:"hi" ~media_ids:[]
+    (fun o -> result := Some o);
+  (match !result with
+   | Some (Error_types.Failure (Error_types.Network_error (Error_types.Outcome_unknown _) as err)) ->
+       assert (not (Error_types.is_retryable err));
+       assert (Error_types.classify_error err = Error_types.Permanent_failure);
+       assert (Error_types.get_retry_delay err = None)
+   | _ -> failwith "a create that got no answer must be Outcome_unknown");
+  print_endline "✓ Tweet create transport failure is Outcome_unknown, never retryable"
+
+let test_media_upload_transport_failure_stays_retryable () =
+  reset_script (fun ~url ~body:_ ->
+    if string_contains url "/media/upload" then Error "connection reset"
+    else scripted_json 201 {|{"data":{"id":"tweet_1"}}|});
+  let result = ref None in
+  Twitter_scripted.post_single ~account_id:"a" ~text:"hi"
+    ~media_urls:["https://example.com/a.png"] (fun o -> result := Some o);
+  (match !result with
+   | Some (Error_types.Failure (Error_types.Network_error (Error_types.Connection_failed _))) -> ()
+   | _ -> failwith "upload transport failure must stay Connection_failed");
+  print_endline "✓ Media upload transport failure stays a retryable Connection_failed"
+
+let upload_ok ~url ~body:_ =
+  if string_contains url "/media/upload" then scripted_json 200 {|{"data":{"id":"media_1"}}|}
+  else if string_contains url "/media/metadata" then scripted_json 200 "{}"
+  else scripted_json 201 {|{"data":{"id":"tweet_1"}}|}
+
+let test_blank_alt_text_skips_metadata_request () =
+  reset_script upload_ok;
+  let result = ref None in
+  Twitter_scripted.post_single ~account_id:"a" ~text:"hi"
+    ~media_urls:["https://example.com/a.png"] ~alt_texts:[Some "  \n\t "]
+    (fun o -> result := Some o);
+  (match !result with
+   | Some (Error_types.Success "tweet_1") -> ()
+   | _ -> failwith "post with blank alt text must succeed");
+  assert (scripted_requests_to "/media/metadata" = []);
+  assert (Twitter_scripted.normalize_alt_text (Some "  a cat  ") = Some "a cat");
+  assert (Twitter_scripted.normalize_alt_text (Some " ") = None);
+  print_endline "✓ Whitespace-only alt text sends no /2/media/metadata request"
+
+let test_upload_media_from_url_returns_reusable_id () =
+  reset_script upload_ok;
+  let result = ref None in
+  Twitter_scripted.upload_media_from_url ~account_id:"a" ~url:"https://example.com/a.png"
+    ~alt_text:" a cat " () (fun o -> result := Some o);
+  (match !result with
+   | Some (Error_types.Success "media_1") -> ()
+   | _ -> failwith "upload_media_from_url must return the media id");
+  (match scripted_requests_to "/media/metadata" with
+   | [ (_, _, body) ] -> assert (string_contains body {|"text":"a cat"|})
+   | _ -> failwith "alt text must be set once, trimmed");
+  assert (scripted_requests_to "/tweets" = []);
+  print_endline "✓ upload_media_from_url uploads without creating a tweet"
+
+let test_create_with_expired_media_id_is_resource_not_found () =
+  reset_script (fun ~url ~body:_ ->
+    if string_contains url "/tweets" then
+      scripted_json 400
+        {|{"errors":[{"parameters":{"media.media_ids":["media_old"]},"message":"Your media IDs are invalid."}],"title":"Invalid Request","detail":"One or more parameters to your request was invalid."}|}
+    else scripted_json 200 "{}");
+  let result = ref None in
+  Twitter_scripted.post_single_with_media_ids ~account_id:"a" ~text:"hi" ~media_ids:["media_old"]
+    (fun o -> result := Some o);
+  (match !result with
+   | Some (Error_types.Failure (Error_types.Resource_not_found what)) ->
+       assert (string_contains what "media_old")
+   | _ -> failwith "a 400 naming the media of attached ids must be Resource_not_found");
+  print_endline "✓ Create with an expired media id is Resource_not_found"
+
+let thread_script ?(prefix = "t") ~fail_on_create () =
+  let creates = ref 0 in
+  fun ~url ~body:_ ->
+    if string_contains url "/tweets" then begin
+      incr creates;
+      if !creates = fail_on_create then scripted_json 503 {|{"title":"Service Unavailable","detail":"Over capacity"}|}
+      else scripted_json 201 (Printf.sprintf {|{"data":{"id":"%s%d"}}|} prefix !creates)
+    end else scripted_json 200 "{}"
+
+let test_partial_thread_reports_typed_stop () =
+  reset_script (thread_script ~fail_on_create:2 ());
+  let result = ref None in
+  Twitter_scripted.post_thread_with_media_ids ~account_id:"a" ~texts:["one"; "two"; "three"]
+    ~media_ids_per_post:[] (fun o -> result := Some o);
+  (match !result with
+   | Some (Error_types.Partial_success { result = r; warnings }) ->
+       assert (r.Error_types.posted_ids = ["t1"]);
+       assert (r.failed_at_index = Some 1);
+       (match List.rev warnings with
+        | Error_types.Thread_stopped { index = 1; error = Error_types.Api_error { status_code = 503; _ } } :: _ -> ()
+        | _ -> failwith "the stop must be a typed Thread_stopped warning")
+   | _ -> failwith "a thread that stopped after posting must be a partial success");
+  (* Nothing after the failure was attempted. *)
+  assert (List.length (scripted_requests_to "/tweets") = 2);
+  print_endline "✓ Partial thread reports posted ids and a typed Thread_stopped"
+
+let test_thread_resume_replies_to_given_tweet () =
+  reset_script (thread_script ~prefix:"n" ~fail_on_create:0 ());
+  let result = ref None in
+  Twitter_scripted.post_thread_with_media_ids ~account_id:"a" ~texts:["two"; "three"]
+    ~media_ids_per_post:[] ~reply_to_id:"t1" (fun o -> result := Some o);
+  (match !result with
+   | Some (Error_types.Success r) -> assert (r.Error_types.posted_ids = ["n1"; "n2"])
+   | _ -> failwith "resumed thread must succeed");
+  (match scripted_requests_to "/tweets" with
+   | [ (_, _, first); (_, _, second) ] ->
+       assert (string_contains first {|"in_reply_to_tweet_id":"t1"|});
+       assert (string_contains first {|"text":"two"|});
+       assert (string_contains second {|"in_reply_to_tweet_id":"n1"|})
+   | _ -> failwith "resume must create exactly the remaining tweets");
+  print_endline "✓ Thread resume replies to the given tweet and posts only the rest"
+
+let test_post_thread_media_failure_mid_thread_keeps_posted_ids () =
+  (* Item 2's media upload fails after item 1 went out: the posted id is
+     kept and the stop carries the typed upload error. *)
+  let uploads = ref 0 in
+  reset_script (fun ~url ~body:_ ->
+    if string_contains url "/media/upload" then begin
+      incr uploads;
+      if !uploads = 2 then scripted_json 400 {|{"detail":"Unsupported media"}|}
+      else scripted_json 200 {|{"data":{"id":"media_1"}}|}
+    end else scripted_json 201 {|{"data":{"id":"t1"}}|});
+  let result = ref None in
+  Twitter_scripted.post_thread ~account_id:"a" ~texts:["one"; "two"]
+    ~media_urls_per_post:[["https://example.com/a.png"]; ["https://example.com/b.png"]]
+    (fun o -> result := Some o);
+  (match !result with
+   | Some (Error_types.Partial_success { result = r; warnings }) ->
+       assert (r.Error_types.posted_ids = ["t1"]);
+       assert (List.exists (function
+         | Error_types.Thread_stopped { index = 1; error = Error_types.Api_error { status_code = 400; _ } } -> true
+         | _ -> false) warnings)
+   | _ -> failwith "media failure mid-thread must keep the posted ids");
+  print_endline "✓ post_thread media failure mid-thread keeps posted ids"
+
+let test_thread_stopped_warning_renders () =
+  let text = Error_types.warning_to_string
+    (Error_types.Thread_stopped { index = 2; error = Error_types.Duplicate_content }) in
+  assert (string_contains text "item 3");
+  print_endline "✓ Thread_stopped renders a 1-based item"
+
+let () =
+  print_endline "";
+  print_endline "--- Billed request discipline ---";
+  test_media_upload_rejection_is_permanent_and_creates_nothing ();
+  test_media_upload_429_stays_rate_limited ();
+  test_tweet_create_transport_failure_is_outcome_unknown ();
+  test_media_upload_transport_failure_stays_retryable ();
+  test_blank_alt_text_skips_metadata_request ();
+  test_upload_media_from_url_returns_reusable_id ();
+  test_create_with_expired_media_id_is_resource_not_found ();
+  test_partial_thread_reports_typed_stop ();
+  test_thread_resume_replies_to_given_tweet ();
+  test_post_thread_media_failure_mid_thread_keeps_posted_ids ();
+  test_thread_stopped_warning_renders ()

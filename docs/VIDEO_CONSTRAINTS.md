@@ -29,12 +29,12 @@ This document provides comprehensive video upload requirements for each social m
 - **Supported formats**: MP4 (H.264 video, AAC audio)
 - **Maximum resolution**: 1920x1200 (or 1200x1920)
 - **Frame rate**: 40 fps max
-- **Chunk size**: 5 MB (for chunked upload)
+- **Chunk size**: 4 MiB per APPEND (X documents up to 5 MiB, but exact 5 MiB chunks plus multipart framing were answered with HTTP 413)
 
 ### Upload Method
 Uses chunked upload with INIT/APPEND/FINALIZE flow:
 1. `POST media/upload` (INIT) - Initialize upload, get media_id
-2. `POST media/upload` (APPEND) - Upload chunks (5MB each)
+2. `POST media/upload` (APPEND) - Upload chunks (4 MiB each; every APPEND is a request)
 3. `POST media/upload` (FINALIZE) - Complete upload
 4. `GET media/upload` (STATUS) - Poll until processing complete
 
@@ -43,7 +43,7 @@ Uses chunked upload with INIT/APPEND/FINALIZE flow:
 (* packages/social-twitter-v2/lib/twitter_v2.ml *)
 let max_video_size_bytes = 512 * 1024 * 1024  (* 512 MB *)
 let max_video_duration_seconds = 140
-let video_chunk_size = 5 * 1024 * 1024  (* 5 MB *)
+let media_upload_chunk_size_bytes = 4 * 1024 * 1024  (* 4 MiB *)
 ```
 
 ### Official Documentation

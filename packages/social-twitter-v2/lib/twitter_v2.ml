@@ -1311,6 +1311,35 @@ module Make_coordinated (Config : COORDINATED_CONFIG) = struct
           Media_processing_pending check_after_secs
       | _ -> Media_processing_succeeded
 
+  (* Media endpoints are safe to call again: a lost upload leaves at most an
+     orphan media id that X expires on its own. Their transport failures are
+     the ordinary retryable network error. *)
+  let media_transport_error err =
+    Error_types.Network_error (Error_types.Connection_failed err)
+
+  (* X finished processing the file and refused it (unsupported codec,
+     corrupt data). The same bytes fail the same way on every retry, so this
+     is a verdict on the media, not a transient failure. *)
+  let media_processing_failed_error ~media_id message =
+    Error_types.Validation_error
+      [ Error_types.Media_unsupported_format
+          (Printf.sprintf "X could not process media_id=%s: %s" media_id message) ]
+
+  (** Bytes per APPEND request of the chunked upload. X documents chunks of
+      up to 5 MiB, but multipart framing adds bytes around the media part and
+      exact 5 MiB chunks were rejected with HTTP 413 before the API answered,
+      so the raw chunk stays at 4 MiB. Every APPEND is a request, so the
+      larger the chunk, the fewer requests a video costs. *)
+  let media_upload_chunk_size_bytes = 4 * 1024 * 1024
+
+  (** Alt text as it is sent: trimmed, and [None] when nothing but
+      whitespace is left, so a blank alt text never costs a
+      POST /2/media/metadata request. *)
+  let normalize_alt_text alt_text =
+    match Option.map String.trim alt_text with
+    | Some "" | None -> None
+    | Some _ as trimmed -> trimmed
+
   let get_media_processing_status ~auth_ctx ~media_id on_success on_error =
     let query = Uri.encoded_of_query [
       ("command", ["STATUS"]);
@@ -1321,59 +1350,54 @@ module Make_coordinated (Config : COORDINATED_CONFIG) = struct
     Config.Http.get ~headers url
       (fun response ->
         if response.status >= 200 && response.status < 300 then
-          try
-            let json = Yojson.Basic.from_string response.body in
-            on_success (parse_media_processing_status json)
-          with e ->
-            on_error (Printf.sprintf "Failed to parse media STATUS response: %s" (Printexc.to_string e))
+          match Yojson.Basic.from_string response.body with
+          | json -> on_success (parse_media_processing_status json)
+          | exception e ->
+              on_error (Error_types.Internal_error
+                (Printf.sprintf "Failed to parse media STATUS response: %s" (Printexc.to_string e)))
         else
-          on_error (Printf.sprintf "Media STATUS check failed (%d): %s" response.status response.body))
-      on_error
+          on_error (parse_api_error ~status_code:response.status ~body:response.body
+            ~headers:response.headers))
+      (fun err -> on_error (media_transport_error err))
 
   let wait_for_media_processing ~auth_ctx ~media_id ?(max_attempts=20) on_success on_error =
     let sleep_for_poll_delay seconds on_continue =
       if seconds > 0 then
         Config.sleep ~seconds:(float_of_int seconds) on_continue (fun err ->
-          on_error (Printf.sprintf
-            "Media processing wait for media_id=%s interrupted: %s" media_id err))
+          on_error (Error_types.Internal_error (Printf.sprintf
+            "Media processing wait for media_id=%s interrupted: %s" media_id err)))
       else on_continue ()
     in
-    let rec poll attempt last_check_after_secs =
+    let rec poll attempt =
       if attempt >= max_attempts then
-        let hint =
-          match last_check_after_secs with
-          | Some secs -> Printf.sprintf " Last check_after_secs=%d." secs
-          | None -> ""
-        in
-        on_error (Printf.sprintf
-          "Media processing timeout for media_id=%s after %d STATUS attempts.%s"
-          media_id max_attempts hint)
+        (* X is still processing: no verdict on the file, try again later. *)
+        on_error (Error_types.Network_error Error_types.Timeout)
       else
         get_media_processing_status ~auth_ctx ~media_id
           (function
             | Media_processing_succeeded -> on_success ()
             | Media_processing_failed msg ->
-                on_error (Printf.sprintf "Media processing failed for media_id=%s: %s" media_id msg)
+                on_error (media_processing_failed_error ~media_id msg)
             | Media_processing_pending check_after_secs ->
                 sleep_for_poll_delay (Option.value ~default:1 check_after_secs)
-                  (fun () -> poll (attempt + 1) check_after_secs))
+                  (fun () -> poll (attempt + 1)))
           on_error
     in
-    poll 0 None
+    poll 0
 
   let finalize_media_upload_result ~auth_ctx ~media_id ~alt_text on_success =
-    match alt_text with
-    | Some alt when String.length alt > 0 ->
+    match normalize_alt_text alt_text with
+    | Some alt ->
         update_media_metadata ~auth_ctx ~media_id ~alt_text:alt
           (fun alt_text_succeeded -> on_success (media_id, not alt_text_succeeded))
-    | _ -> on_success (media_id, false)
+    | None -> on_success (media_id, false)
 
   let ensure_media_processing_ready ~auth_ctx ~media_id ~initial_status ~alt_text on_success on_error =
     match initial_status with
     | Media_processing_succeeded ->
         finalize_media_upload_result ~auth_ctx ~media_id ~alt_text on_success
     | Media_processing_failed msg ->
-        on_error (Printf.sprintf "Media processing failed for media_id=%s: %s" media_id msg)
+        on_error (media_processing_failed_error ~media_id msg)
     | Media_processing_pending _ ->
         wait_for_media_processing ~auth_ctx ~media_id
           (fun () -> finalize_media_upload_result ~auth_ctx ~media_id ~alt_text on_success)
@@ -1387,6 +1411,12 @@ module Make_coordinated (Config : COORDINATED_CONFIG) = struct
       
       Reference: https://docs.x.com/x-api/media/upload-media
       
+      Failures are typed: an HTTP answer goes through {!parse_api_error}
+      (a 4xx other than 429 is permanent, 429 is [Rate_limited], 5xx stays an
+      [Api_error] a caller may retry), a file X refuses after processing is
+      [Validation_error [Media_unsupported_format _]], a transport failure is
+      [Network_error (Connection_failed _)].
+
       Note: 403 errors typically indicate:
       - Missing OAuth scopes (need tweet.write, users.read)
       - App permissions not set to "Read and Write" in Developer Portal
@@ -1426,35 +1456,43 @@ module Make_coordinated (Config : COORDINATED_CONFIG) = struct
     Config.Http.post ~headers ~body url
       (fun response ->
         if response.status >= 200 && response.status < 300 then
-          try
-            let json = Yojson.Basic.from_string response.body in
-            (* X API v2 returns: { "data": { "id": "...", "media_key": "...", ... } }
-               Per official docs: https://docs.x.com/x-api/media/upload-media *)
-            let media_id = 
-              try json |> Yojson.Basic.Util.member "data" |> Yojson.Basic.Util.member "id" |> Yojson.Basic.Util.to_string
-              with _ -> 
-                (* Fallback for alternative response formats *)
-                try json |> Yojson.Basic.Util.member "id" |> Yojson.Basic.Util.to_string
-                with _ -> json |> Yojson.Basic.Util.member "media_id_string" |> Yojson.Basic.Util.to_string
-            in
-            let processing_status = parse_media_processing_status json in
-            ensure_media_processing_ready ~auth_ctx ~media_id ~initial_status:processing_status ~alt_text
-              on_success on_error
-          with e ->
-            on_error (Printf.sprintf "Failed to parse media response: %s\nBody: %s" (Printexc.to_string e) response.body)
-        else if response.status = 403 then
-          on_error (Printf.sprintf "Twitter media upload forbidden (403). Please disconnect and reconnect your Twitter account to refresh authentication. Details: %s" response.body)
+          let parsed =
+            try
+              let json = Yojson.Basic.from_string response.body in
+              (* X API v2 returns: { "data": { "id": "...", "media_key": "...", ... } }
+                 Per official docs: https://docs.x.com/x-api/media/upload-media *)
+              let media_id = 
+                try json |> Yojson.Basic.Util.member "data" |> Yojson.Basic.Util.member "id" |> Yojson.Basic.Util.to_string
+                with _ -> 
+                  (* Fallback for alternative response formats *)
+                  try json |> Yojson.Basic.Util.member "id" |> Yojson.Basic.Util.to_string
+                  with _ -> json |> Yojson.Basic.Util.member "media_id_string" |> Yojson.Basic.Util.to_string
+              in
+              Ok (media_id, parse_media_processing_status json)
+            with e ->
+              Error (Error_types.Internal_error (Printf.sprintf "Failed to parse media response: %s\nBody: %s"
+                (Printexc.to_string e) response.body))
+          in
+          match parsed with
+          | Ok (media_id, processing_status) ->
+              ensure_media_processing_ready ~auth_ctx ~media_id ~initial_status:processing_status ~alt_text
+                on_success on_error
+          | Error err -> on_error err
         else
-          on_error (Printf.sprintf "Media upload error (%d): %s" response.status response.body))
-      on_error
+          on_error (parse_api_error ~status_code:response.status ~body:response.body
+            ~headers:response.headers))
+      (fun err -> on_error (media_transport_error err))
   
   (** Chunked media upload for large files (videos) using X API v2
 
       This implements the 3-phase upload process using the dedicated v2 chunked
       upload endpoints (introduced April 2025, mandatory after June 2025):
       1. INIT - POST /2/media/upload/initialize with JSON body
-      2. APPEND - POST /2/media/upload/{id}/append with multipart (media + segment_index)
+      2. APPEND - POST /2/media/upload/{id}/append with multipart (media + segment_index),
+         {!media_upload_chunk_size_bytes} per request
       3. FINALIZE - POST /2/media/upload/{id}/finalize
+
+      Failures are typed as for {!upload_media}.
 
       Reference: https://docs.x.com/x-api/media/quickstart/media-upload-chunked
   *)
@@ -1464,6 +1502,9 @@ module Make_coordinated (Config : COORDINATED_CONFIG) = struct
       else if mime_type = "image/gif" then "tweet_gif"
       else "tweet_image" in
     let total_bytes = String.length media_data in
+    let http_error (response : Social_core.response) =
+      parse_api_error ~status_code:response.status ~body:response.body ~headers:response.headers
+    in
     (* Phase 1: INIT - POST /2/media/upload/initialize with JSON body *)
     let init_url = Printf.sprintf "%s/media/upload/initialize" twitter_upload_base in
     let init_body = Yojson.Basic.to_string (`Assoc [
@@ -1476,86 +1517,247 @@ module Make_coordinated (Config : COORDINATED_CONFIG) = struct
       :: auth_ctx.make_auth_headers ~http_method:"POST" ~url:init_url
     in
 
+    (* Phase 3: FINALIZE - POST /2/media/upload/{id}/finalize *)
+    let finalize media_id_string =
+      let finalize_url = Printf.sprintf "%s/media/upload/%s/finalize" twitter_upload_base media_id_string in
+      let finalize_headers = auth_ctx.make_auth_headers ~http_method:"POST" ~url:finalize_url in
+      Config.Http.post ~headers:finalize_headers finalize_url
+        (fun finalize_response ->
+          if finalize_response.status >= 200 && finalize_response.status < 300 then
+            let initial_status =
+              try
+                let finalize_json = Yojson.Basic.from_string finalize_response.body in
+                parse_media_processing_status finalize_json
+              with _ -> Media_processing_succeeded
+            in
+            ensure_media_processing_ready
+              ~auth_ctx
+              ~media_id:media_id_string
+              ~initial_status
+              ~alt_text
+              on_success
+              on_error
+          else
+            on_error (http_error finalize_response))
+        (fun err -> on_error (media_transport_error err))
+    in
+
+    (* Phase 2: APPEND chunks - POST /2/media/upload/{id}/append with multipart. *)
+    let rec upload_chunks media_id_string offset segment_index =
+      if offset >= total_bytes then finalize media_id_string
+      else begin
+        let remaining = total_bytes - offset in
+        let current_chunk_size = min media_upload_chunk_size_bytes remaining in
+        let chunk = String.sub media_data offset current_chunk_size in
+
+        let append_url = Printf.sprintf "%s/media/upload/%s/append" twitter_upload_base media_id_string in
+        let append_parts = [
+          { Social_core.name = "segment_index"; content = string_of_int segment_index; filename = None; content_type = None };
+          { name = "media"; content = chunk; filename = Some "chunk"; content_type = Some "application/octet-stream" };
+        ] in
+
+        let append_headers = auth_ctx.make_auth_headers ~http_method:"POST" ~url:append_url in
+        Config.Http.post_multipart ~headers:append_headers ~parts:append_parts append_url
+          (fun append_response ->
+            if append_response.status >= 200 && append_response.status < 300 then
+              upload_chunks media_id_string (offset + current_chunk_size) (segment_index + 1)
+            else
+              on_error (http_error append_response))
+          (fun err -> on_error (media_transport_error err))
+      end
+    in
+
     Config.Http.post ~headers:init_headers ~body:init_body init_url
       (fun init_response ->
         if init_response.status >= 200 && init_response.status < 300 then
-          try
-            let init_json = Yojson.Basic.from_string init_response.body in
-            (* v2 returns { "data": { "id": "...", "media_key": "...", "expires_after_secs": ... } } *)
-            let media_id_string =
-              try init_json |> Yojson.Basic.Util.member "data" |> Yojson.Basic.Util.member "id" |> Yojson.Basic.Util.to_string
-              with _ -> init_json |> Yojson.Basic.Util.member "media_id_string" |> Yojson.Basic.Util.to_string
-            in
-
-            (* Phase 2: APPEND chunks - POST /2/media/upload/{id}/append with multipart.
-               Keep raw chunks well below X's request-size ceiling, because multipart
-               framing adds bytes around the media part and exact 5 MiB chunks can
-               be rejected with HTTP 413 before the API returns a JSON error. *)
-            let chunk_size = 1024 * 1024 in
-            let rec upload_chunks offset segment_index =
-              if offset >= total_bytes then begin
-                (* Phase 3: FINALIZE - POST /2/media/upload/{id}/finalize *)
-                let finalize_url = Printf.sprintf "%s/media/upload/%s/finalize" twitter_upload_base media_id_string in
-
-                let finalize_headers = auth_ctx.make_auth_headers ~http_method:"POST" ~url:finalize_url in
-                Config.Http.post ~headers:finalize_headers finalize_url
-                  (fun finalize_response ->
-                    if finalize_response.status >= 200 && finalize_response.status < 300 then
-                      let initial_status =
-                        try
-                          let finalize_json = Yojson.Basic.from_string finalize_response.body in
-                          parse_media_processing_status finalize_json
-                        with _ -> Media_processing_succeeded
-                      in
-                      ensure_media_processing_ready
-                        ~auth_ctx
-                        ~media_id:media_id_string
-                        ~initial_status
-                        ~alt_text
-                        on_success
-                        on_error
-                    else
-                      on_error (Printf.sprintf "Failed to finalize upload (%d): %s"
-                        finalize_response.status finalize_response.body))
-                  on_error
-              end else begin
-                (* Upload next chunk *)
-                let remaining = total_bytes - offset in
-                let current_chunk_size = min chunk_size remaining in
-                let chunk = String.sub media_data offset current_chunk_size in
-
-                let append_url = Printf.sprintf "%s/media/upload/%s/append" twitter_upload_base media_id_string in
-                let append_parts = [
-                  { Social_core.name = "segment_index"; content = string_of_int segment_index; filename = None; content_type = None };
-                  { name = "media"; content = chunk; filename = Some "chunk"; content_type = Some "application/octet-stream" };
-                ] in
-
-                let append_headers = auth_ctx.make_auth_headers ~http_method:"POST" ~url:append_url in
-                Config.Http.post_multipart ~headers:append_headers ~parts:append_parts append_url
-                  (fun append_response ->
-                    if append_response.status >= 200 && append_response.status < 300 then
-                      upload_chunks (offset + current_chunk_size) (segment_index + 1)
-                    else
-                      on_error (Printf.sprintf "Failed to append chunk %d (%d): %s"
-                        segment_index append_response.status append_response.body))
-                  on_error
-              end
-            in
-            upload_chunks 0 0
-          with e ->
-            on_error (Printf.sprintf "Failed to parse INIT response: %s" (Printexc.to_string e))
-        else if init_response.status = 403 then
-          on_error (Printf.sprintf "Twitter chunked upload forbidden (403). Common causes: 1) App needs 'Read and Write' permissions in Developer Portal, 2) OAuth token missing required scopes (tweet.write), 3) Free API tier doesn't support media upload (upgrade to Basic). Details: %s" init_response.body)
+          (* v2 returns { "data": { "id": "...", "media_key": "...", "expires_after_secs": ... } } *)
+          let media_id_result =
+            try
+              let init_json = Yojson.Basic.from_string init_response.body in
+              Ok (try init_json |> Yojson.Basic.Util.member "data" |> Yojson.Basic.Util.member "id" |> Yojson.Basic.Util.to_string
+                  with _ -> init_json |> Yojson.Basic.Util.member "media_id_string" |> Yojson.Basic.Util.to_string)
+            with e ->
+              Error (Error_types.Internal_error
+                (Printf.sprintf "Failed to parse INIT response: %s" (Printexc.to_string e)))
+          in
+          match media_id_result with
+          | Ok media_id_string -> upload_chunks media_id_string 0 0
+          | Error err -> on_error err
         else
-          on_error (Printf.sprintf "Failed to initialize upload (%d): %s"
-            init_response.status init_response.body))
-      on_error
+          on_error (http_error init_response))
+      (fun err -> on_error (media_transport_error err))
 
   let upload_media_with_mode ~auth_ctx ~media_data ~mime_type ~alt_text on_success on_error =
     if String.starts_with ~prefix:"video/" mime_type then
       upload_media_chunked ~auth_ctx ~media_data ~mime_type ~alt_text () on_success on_error
     else
       upload_media ~auth_ctx ~media_data ~mime_type ~alt_text on_success on_error
+
+  let media_type_of_mime mime_type =
+    if String.starts_with ~prefix:"video/" mime_type then Platform_types.Video
+    else if mime_type = "image/gif" then Platform_types.Gif
+    else Platform_types.Image
+
+  (* Download one remote item and upload it to X. With
+     [validate_media_before_upload] the downloaded size and format are
+     checked first. [on_uploaded (media_id, alt_text_failed)]. *)
+  let fetch_and_upload_media ~auth_ctx ~validate_media_before_upload ~url ~alt_text on_uploaded on_error =
+    fetch_remote_media ~url
+      (fun (media_resp : Social_core.response) ->
+        let mime_type =
+          List.assoc_opt "content-type" media_resp.headers
+          |> Option.value ~default:"image/jpeg"
+        in
+        let validation_result =
+          if validate_media_before_upload then
+            validate_media ~media:{
+              Platform_types.media_type = media_type_of_mime mime_type;
+              mime_type;
+              file_size_bytes = String.length media_resp.body;
+              width = None;  (* Not available from download *)
+              height = None;
+              duration_seconds = None;  (* Would require parsing video *)
+              alt_text;
+            }
+          else Ok ()
+        in
+        match validation_result with
+        | Error errs -> on_error (Error_types.Validation_error errs)
+        | Ok () ->
+            upload_media_with_mode ~auth_ctx ~media_data:media_resp.body ~mime_type ~alt_text
+              on_uploaded on_error)
+      (fun err -> on_error (media_transport_error err))
+
+  (* Upload [(url, alt_text)] items in order. [on_complete (media_ids,
+     warnings)]: an alt text X did not accept is an [Alt_text_failed]
+     warning, not a failure. *)
+  let upload_media_items ~auth_ctx ~validate_media_before_upload items on_complete on_error =
+    let rec upload items media_ids_rev warnings_rev =
+      match items with
+      | [] -> on_complete (List.rev media_ids_rev, List.rev warnings_rev)
+      | (url, alt_text) :: rest ->
+          fetch_and_upload_media ~auth_ctx ~validate_media_before_upload ~url ~alt_text
+            (fun (media_id, alt_text_failed) ->
+              let warnings_rev =
+                if alt_text_failed then Error_types.Alt_text_failed media_id :: warnings_rev
+                else warnings_rev
+              in
+              upload rest (media_id :: media_ids_rev) warnings_rev)
+            on_error
+    in
+    upload items [] []
+
+  (* Pair each URL with its alt text ([None] past the end of [alt_texts]);
+     at most [max_images] items, X's per-tweet attachment limit. *)
+  let media_items ~media_urls ~alt_texts =
+    List.filteri (fun i _ -> i < max_images)
+      (List.mapi (fun i url -> (url, Option.join (List.nth_opt alt_texts i))) media_urls)
+
+  (** [upload_media_from_url ~account_id ~url ?alt_text () on_result]
+      downloads [url] (the shared read-retry policy), uploads it to X
+      (simple upload for images, chunked for video), waits for processing
+      and sets [alt_text] (trimmed; blank means none). [on_result] receives
+      the media id: [Success], [Partial_success] with [Alt_text_failed]
+      when only the alt text could not be set, or [Failure] with the typed
+      error described at {!upload_media}.
+
+      X keeps an uploaded media id usable for about 24 hours
+      ([expires_after_secs] in the upload answer). A caller that stores the
+      id can create the post later, for example on a retry, with
+      {!post_single_with_media_ids} or {!post_thread_with_media_ids}
+      instead of uploading the same file again. *)
+  let upload_media_from_url ~account_id ~url ?alt_text () on_result =
+    ensure_valid_token ~account_id
+      (fun auth_ctx ->
+        fetch_and_upload_media ~auth_ctx ~validate_media_before_upload:false ~url ~alt_text
+          (fun (media_id, alt_text_failed) ->
+            if alt_text_failed then
+              on_result (Error_types.Partial_success
+                { result = media_id; warnings = [ Error_types.Alt_text_failed media_id ] })
+            else on_result (Error_types.Success media_id))
+          (fun err -> on_result (Error_types.Failure err)))
+      (fun err -> on_result (Error_types.Failure err))
+
+  let string_mentions ~needle haystack =
+    match Str.search_forward (Str.regexp_string needle) haystack 0 with
+    | _ -> true
+    | exception Not_found -> false
+
+  (** The typed error of a POST /2/tweets answer that is not 2xx: that of
+      {!parse_api_error}, except that a 400 which names the media of a
+      request that attached [media_ids] is [Resource_not_found]. Those ids
+      expired (X keeps uploads about 24 hours) or are not usable by this
+      account, which a fresh upload fixes and a retry of the same request
+      does not. *)
+  let tweet_create_error ~media_ids ~status_code ~body ~headers =
+    match parse_api_error ~status_code ~body ~headers, media_ids with
+    | Error_types.Api_error { status_code = 400; _ }, _ :: _
+      when string_mentions ~needle:"media" (String.lowercase_ascii body) ->
+        Error_types.Resource_not_found
+          (Printf.sprintf "media_ids %s" (String.concat "," media_ids))
+    | error, _ -> error
+
+  (* The one POST /2/tweets of the posting functions. A transport failure is
+     [Network_error (Outcome_unknown _)]: creating a tweet is not idempotent,
+     and the HTTP client's failure (a timeout, a reset connection) does not
+     say whether X received the request before it failed, so X may have
+     created the tweet. Retrying would create it a second time. *)
+  let create_tweet ~auth_ctx ~fields ~media_ids ?reply_to_id on_result =
+    let url = Printf.sprintf "%s/tweets" twitter_api_base in
+    let fields =
+      match reply_to_id with
+      | Some id -> ("reply", `Assoc [("in_reply_to_tweet_id", `String id)]) :: fields
+      | None -> fields
+    in
+    let fields =
+      match media_ids with
+      | [] -> fields
+      | _ :: _ ->
+          ("media", `Assoc [
+            ("media_ids", `List (List.map (fun id -> `String id) media_ids))
+          ]) :: fields
+    in
+    let body = Yojson.Basic.to_string (`Assoc fields) in
+    let headers =
+      ("Content-Type", "application/json")
+      :: auth_ctx.make_auth_headers ~http_method:"POST" ~url:url
+    in
+    Config.Http.post ~headers ~body url
+      (fun response ->
+        if response.status >= 200 && response.status < 300 then
+          match
+            Yojson.Basic.from_string response.body
+            |> Yojson.Basic.Util.member "data"
+            |> Yojson.Basic.Util.member "id"
+            |> Yojson.Basic.Util.to_string
+          with
+          | tweet_id ->
+              record_post ();
+              on_result (Ok tweet_id)
+          | exception e ->
+              on_result (Error (Error_types.Internal_error
+                (Printf.sprintf "Failed to parse response: %s" (Printexc.to_string e))))
+        else
+          on_result (Error (tweet_create_error ~media_ids ~status_code:response.status
+            ~body:response.body ~headers:response.headers)))
+      (fun err ->
+        on_result (Error (Error_types.Network_error (Error_types.Outcome_unknown err))))
+
+  (* A thread that stopped at item [index]: nothing posted is a plain
+     failure; otherwise the ids that went out, [failed_at_index], and the
+     typed error as a [Thread_stopped] warning after [warnings]. *)
+  let thread_stopped_outcome ~warnings ~posted_ids ~total_requested ~index error =
+    match posted_ids with
+    | [] -> Error_types.Failure error
+    | _ :: _ ->
+        Error_types.Partial_success {
+          result = { Error_types.posted_ids; failed_at_index = Some index; total_requested };
+          warnings = warnings @ [ Error_types.Thread_stopped { index; error } ];
+        }
+
+  let thread_completed_outcome ~warnings ~posted_ids ~total_requested =
+    Error_types.outcome_add_warnings warnings
+      (Error_types.Success { Error_types.posted_ids; failed_at_index = None; total_requested })
   
   (** Post a single tweet with optional media
       
@@ -1567,7 +1769,9 @@ module Make_coordinated (Config : COORDINATED_CONFIG) = struct
              download but before upload to Twitter. Returns validation error if media 
              exceeds limits (512MB for video, 5MB for images, 15MB for GIFs).
              Default: false (for backward compatibility)
-      @param on_result Callback receiving the outcome with tweet ID
+      @param on_result Callback receiving the outcome with tweet ID. A
+             transport failure of the create request is
+             [Network_error (Outcome_unknown _)]: the tweet may exist.
   *)
   let post_single ~account_id ~text ~media_urls ?(alt_texts=[]) ?(validate_media_before_upload=false) ?reply_settings ?community_id ?(share_with_followers=false) ?(premium=false) on_result =
     (* Validate before making any API calls *)
@@ -1583,137 +1787,40 @@ module Make_coordinated (Config : COORDINATED_CONFIG) = struct
         | Ok () ->
             ensure_valid_token ~account_id
               (fun auth_ctx ->
-                let accumulated_warnings = ref [] in
-
-                (* Pair URLs with alt text - use None if alt text list is shorter *)
-                let urls_with_alt = List.mapi (fun i url ->
-                  let alt_text = try List.nth alt_texts i with _ -> None in
-                  (url, alt_text)
-                ) media_urls in
-                
-                (* Helper to determine media type from MIME type *)
-                let media_type_of_mime mime_type =
-                  if String.starts_with ~prefix:"video/" mime_type then Platform_types.Video
-                  else if mime_type = "image/gif" then Platform_types.Gif
-                  else Platform_types.Image
-                in
-                
-                (* Helper to upload multiple media in sequence, accumulating warnings for alt text failures *)
-                let rec upload_media_seq urls_with_alt acc on_complete on_err =
-                  match urls_with_alt with
-                  | [] -> on_complete (List.rev acc)
-                  | (url, alt_text) :: rest ->
-                      fetch_remote_media ~url
-                        (fun media_resp ->
-                          let mime_type = 
-                            List.assoc_opt "content-type" media_resp.headers 
-                            |> Option.value ~default:"image/jpeg"
-                          in
-                          let file_size = String.length media_resp.body in
-                          
-                          (* Validate media if requested *)
-                          let validation_result =
-                            if validate_media_before_upload then
-                              let media : Platform_types.post_media = {
-                                media_type = media_type_of_mime mime_type;
-                                mime_type = mime_type;
-                                file_size_bytes = file_size;
-                                width = None;  (* Not available from download *)
-                                height = None;
-                                duration_seconds = None;  (* Would require parsing video *)
-                                alt_text = alt_text;
-                              } in
-                              validate_media ~media
-                            else
-                              Ok ()
-                          in
-                          
-                          match validation_result with
-                          | Error errs ->
-                              on_result (Error_types.Failure (Error_types.Validation_error errs))
-                          | Ok () ->
-                              (* Upload to Twitter - alt text failures become warnings, not errors *)
-                              upload_media_with_mode ~auth_ctx ~media_data:media_resp.body ~mime_type ~alt_text
-                                (fun (media_id, alt_text_failed) -> 
-                                  if alt_text_failed then
-                                    accumulated_warnings := Error_types.Alt_text_failed media_id :: !accumulated_warnings;
-                                  upload_media_seq rest (media_id :: acc) on_complete on_err)
-                                on_err)
-                        on_err
-                in
-                
-                (* Upload media if provided (max 4) *)
-                let media_to_upload = List.filteri (fun i _ -> i < 4) urls_with_alt in
-                upload_media_seq media_to_upload []
-                  (fun media_ids ->
-                    (* Create tweet *)
-                    let url = Printf.sprintf "%s/tweets" twitter_api_base in
-                    
-                    let base_fields =
+                upload_media_items ~auth_ctx ~validate_media_before_upload
+                  (media_items ~media_urls ~alt_texts)
+                  (fun (media_ids, warnings) ->
+                    let fields =
                       [("text", `String text)]
                       |> add_optional_string_field "reply_settings" reply_settings
                       |> add_optional_string_field "community_id" community_id
                     in
                     (* When posting to a community, optionally share with followers *)
-                    let base_fields = match community_id with
+                    let fields = match community_id with
                       | Some _ when share_with_followers ->
-                          ("share_with_followers", `Bool true) :: base_fields
-                      | _ -> base_fields
+                          ("share_with_followers", `Bool true) :: fields
+                      | _ -> fields
                     in
-                    let body_json =
-                      if List.length media_ids > 0 then
-                        `Assoc (("media", `Assoc [
-                          ("media_ids", `List (List.map (fun id -> `String id) media_ids))
-                        ]) :: base_fields)
-                      else
-                        `Assoc base_fields
-                    in
-                    let body = Yojson.Basic.to_string body_json in
-
-                    let headers =
-                      ("Content-Type", "application/json")
-                      :: auth_ctx.make_auth_headers ~http_method:"POST" ~url:url
-                    in
-                    
-                    Config.Http.post ~headers ~body url
-                      (fun response ->
-                        if response.status >= 200 && response.status < 300 then
-                          try
-                            let json = Yojson.Basic.from_string response.body in
-                            let tweet_id = json
-                              |> Yojson.Basic.Util.member "data"
-                              |> Yojson.Basic.Util.member "id"
-                              |> Yojson.Basic.Util.to_string in
-                            record_post ();
-                            if !accumulated_warnings = [] then
-                              on_result (Error_types.Success tweet_id)
-                            else
-                              on_result (Error_types.Partial_success { 
-                                result = tweet_id; 
-                                warnings = !accumulated_warnings 
-                              })
-                          with e ->
-                            on_result (Error_types.Failure (Error_types.Internal_error 
-                              (Printf.sprintf "Failed to parse response: %s" (Printexc.to_string e))))
-                        else
-                          on_result (Error_types.Failure (parse_api_error 
-                            ~status_code:response.status ~body:response.body ~headers:response.headers)))
-                      (fun err -> on_result (Error_types.Failure (Error_types.Network_error 
-                        (Error_types.Connection_failed err)))))
-                   (fun err -> on_result (Error_types.Failure (Error_types.Network_error 
-                    (Error_types.Connection_failed err)))))
+                    create_tweet ~auth_ctx ~fields ~media_ids (function
+                      | Ok tweet_id ->
+                          on_result (Error_types.outcome_add_warnings warnings
+                            (Error_types.Success tweet_id))
+                      | Error err -> on_result (Error_types.Failure err)))
+                  (fun err -> on_result (Error_types.Failure err)))
               (fun err -> on_result (Error_types.Failure err))
   
   (** Post single tweet with pre-uploaded media IDs
       
       This function is for when media has already been uploaded to Twitter
-      and you have the media_ids. Use this when the backend handles media
-      upload separately from posting.
+      and you have the media_ids (for example from {!upload_media_from_url},
+      kept across a retry). An id X no longer accepts is reported as
+      [Resource_not_found]: upload the file again.
       
       @param account_id The account identifier
       @param text The tweet text
       @param media_ids List of pre-uploaded media IDs
-      @param on_result Callback receiving the outcome with tweet ID
+      @param on_result Callback receiving the outcome with tweet ID; see
+             {!post_single} for [Outcome_unknown]
   *)
   let post_single_with_media_ids ~account_id ~text ~media_ids ?(premium=false) on_result =
     let media_count = List.length media_ids in
@@ -1728,57 +1835,29 @@ module Make_coordinated (Config : COORDINATED_CONFIG) = struct
         | Ok () ->
             ensure_valid_token ~account_id
               (fun auth_ctx ->
-                let url = Printf.sprintf "%s/tweets" twitter_api_base in
-                
-                let base_fields = [("text", `String text)] in
-                let body_json = 
-                  if List.length media_ids > 0 then
-                    `Assoc (("media", `Assoc [
-                      ("media_ids", `List (List.map (fun id -> `String id) media_ids))
-                    ]) :: base_fields)
-                  else
-                    `Assoc base_fields
-                in
-                let body = Yojson.Basic.to_string body_json in
-                
-                let headers =
-                  ("Content-Type", "application/json")
-                  :: auth_ctx.make_auth_headers ~http_method:"POST" ~url:url
-                in
-                
-                Config.Http.post ~headers ~body url
-                  (fun response ->
-                    if response.status >= 200 && response.status < 300 then
-                      try
-                        let json = Yojson.Basic.from_string response.body in
-                        let tweet_id = json
-                          |> Yojson.Basic.Util.member "data"
-                          |> Yojson.Basic.Util.member "id"
-                          |> Yojson.Basic.Util.to_string in
-                        record_post ();
-                        on_result (Error_types.Success tweet_id)
-                      with e ->
-                        on_result (Error_types.Failure (Error_types.Internal_error 
-                          (Printf.sprintf "Failed to parse response: %s" (Printexc.to_string e))))
-                    else
-                      on_result (Error_types.Failure (parse_api_error 
-                        ~status_code:response.status ~body:response.body ~headers:response.headers)))
-                   (fun err -> on_result (Error_types.Failure (Error_types.Network_error 
-                    (Error_types.Connection_failed err)))))
+                create_tweet ~auth_ctx ~fields:[("text", `String text)] ~media_ids (function
+                  | Ok tweet_id -> on_result (Error_types.Success tweet_id)
+                  | Error err -> on_result (Error_types.Failure err)))
               (fun err -> on_result (Error_types.Failure err))
   
   (** Post thread with pre-uploaded media IDs
       
-      Each text gets paired with its corresponding media_ids list.
-      The first tweet in the thread can have media, subsequent tweets
-      are replies.
+      Each text gets paired with its corresponding media_ids list. Every
+      tweet after the first replies to the one before it.
       
       @param account_id The account identifier
       @param texts List of tweet texts
       @param media_ids_per_post Media IDs for each post
-      @param on_result Callback receiving the outcome with thread_result
+      @param reply_to_id When given, the first tweet replies to this tweet:
+             resume a thread that stopped by passing the remaining texts and
+             the id of the last tweet that went out
+      @param on_result Callback receiving the outcome with thread_result.
+             When nothing went out it is a [Failure]; when the thread stopped
+             after posting, a [Partial_success] whose [failed_at_index] is
+             set and whose warnings end with [Thread_stopped] carrying the
+             typed error of the item that failed
   *)
-  let post_thread_with_media_ids ~account_id ~texts ~media_ids_per_post ?(premium=false) on_result =
+  let post_thread_with_media_ids ~account_id ~texts ~media_ids_per_post ?reply_to_id ?(premium=false) on_result =
     let media_counts = List.map List.length media_ids_per_post in
     match validate_thread ~texts ~media_counts ~premium () with
     | Error errs ->
@@ -1787,104 +1866,24 @@ module Make_coordinated (Config : COORDINATED_CONFIG) = struct
         ensure_valid_token ~account_id
           (fun auth_ctx ->
             let total_requested = List.length texts in
-            
-            (* Helper to post tweets in sequence with reply references *)
-            let rec post_tweets_seq texts_remaining media_remaining reply_to_id acc_ids =
-              match texts_remaining with
-              | [] -> 
-                  let result = { 
-                    Error_types.posted_ids = List.rev acc_ids; 
-                    failed_at_index = None;
-                    total_requested;
-                  } in
-                  on_result (Error_types.Success result)
-              | text :: rest_texts ->
-                  let current_media = match media_remaining with
-                    | media :: rest_media -> (media, rest_media)
-                    | [] -> ([], [])
-                  in
-                  let (media_ids, next_media) = current_media in
-                  
-                  (* Create tweet *)
-                  let url = Printf.sprintf "%s/tweets" twitter_api_base in
-                  
-                  let base_fields = [("text", `String text)] in
-                  let base_with_reply = match reply_to_id with
-                    | Some id -> ("reply", `Assoc [("in_reply_to_tweet_id", `String id)]) :: base_fields
-                    | None -> base_fields
-                  in
-                  let body_json = 
-                    if List.length media_ids > 0 then
-                      `Assoc (("media", `Assoc [
-                        ("media_ids", `List (List.map (fun id -> `String id) media_ids))
-                      ]) :: base_with_reply)
-                    else
-                      `Assoc base_with_reply
-                  in
-                  let body = Yojson.Basic.to_string body_json in
-                  
-                  let headers =
-                    ("Content-Type", "application/json")
-                    :: auth_ctx.make_auth_headers ~http_method:"POST" ~url:url
-                  in
-                  
-                  Config.Http.post ~headers ~body url
-                    (fun response ->
-                      if response.status >= 200 && response.status < 300 then
-                        try
-                          let json = Yojson.Basic.from_string response.body in
-                          let tweet_id = json
-                            |> Yojson.Basic.Util.member "data"
-                            |> Yojson.Basic.Util.member "id"
-                            |> Yojson.Basic.Util.to_string in
-                          record_post ();
-                          post_tweets_seq rest_texts next_media (Some tweet_id) (tweet_id :: acc_ids)
-                        with e ->
-                          let result = { 
-                            Error_types.posted_ids = List.rev acc_ids;
-                            failed_at_index = Some (total_requested - List.length texts_remaining);
-                            total_requested;
-                          } in
-                          if acc_ids = [] then
-                            on_result (Error_types.Failure (Error_types.Internal_error 
-                              (Printf.sprintf "Failed to parse response: %s" (Printexc.to_string e))))
-                          else
-                            on_result (Error_types.Partial_success { 
-                              result; 
-                              warnings = [Error_types.Enrichment_skipped 
-                                (Printf.sprintf "Parse error: %s" (Printexc.to_string e))]
-                            })
-                      else
-                        let result = { 
-                          Error_types.posted_ids = List.rev acc_ids;
-                          failed_at_index = Some (total_requested - List.length texts_remaining);
-                          total_requested;
-                        } in
-                        let err = parse_api_error ~status_code:response.status ~body:response.body ~headers:response.headers in
-                        if acc_ids = [] then
-                          on_result (Error_types.Failure err)
-                        else
-                          on_result (Error_types.Partial_success { 
-                            result; 
-                            warnings = [Error_types.Enrichment_skipped (Error_types.error_to_string err)]
-                          }))
-                    (fun err ->
-                      let result = { 
-                        Error_types.posted_ids = List.rev acc_ids;
-                        failed_at_index = Some (total_requested - List.length texts_remaining);
-                        total_requested;
-                      } in
-                      if acc_ids = [] then
-                        on_result (Error_types.Failure (Error_types.Network_error 
-                          (Error_types.Connection_failed err)))
-                      else
-                        on_result (Error_types.Partial_success { 
-                          result; 
-                          warnings = [Error_types.Enrichment_skipped err]
-                        }))
+            let items = List.mapi (fun i text ->
+              (text, Option.value ~default:[] (List.nth_opt media_ids_per_post i))) texts
             in
-            
-            post_tweets_seq texts media_ids_per_post None [])
+            let rec post_items index items reply_to_id posted_rev =
+              match items with
+              | [] ->
+                  on_result (thread_completed_outcome ~warnings:[]
+                    ~posted_ids:(List.rev posted_rev) ~total_requested)
+              | (text, media_ids) :: rest ->
+                  create_tweet ~auth_ctx ~fields:[("text", `String text)] ~media_ids ?reply_to_id
+                    (function
+                      | Ok tweet_id ->
+                          post_items (index + 1) rest (Some tweet_id) (tweet_id :: posted_rev)
+                      | Error error ->
+                          on_result (thread_stopped_outcome ~warnings:[]
+                            ~posted_ids:(List.rev posted_rev) ~total_requested ~index error))
+            in
+            post_items 0 items reply_to_id [])
           (fun err -> on_result (Error_types.Failure err))
   
   (** Post thread with media URLs
@@ -1895,9 +1894,11 @@ module Make_coordinated (Config : COORDINATED_CONFIG) = struct
       @param alt_texts_per_post Alt texts for each post's media
       @param validate_media_before_upload When true, validates each media file after 
              download but before upload. Default: false
-      @param on_result Callback receiving the outcome with thread_result
+      @param reply_to_id As for {!post_thread_with_media_ids}
+      @param on_result Callback receiving the outcome with thread_result;
+             partial threads are reported as for {!post_thread_with_media_ids}
   *)
-  let post_thread ~account_id ~texts ~media_urls_per_post ?(alt_texts_per_post=[]) ?(validate_media_before_upload=false) ?(premium=false) on_result =
+  let post_thread ~account_id ~texts ~media_urls_per_post ?(alt_texts_per_post=[]) ?(validate_media_before_upload=false) ?reply_to_id ?(premium=false) on_result =
     let media_counts = List.map List.length media_urls_per_post in
     match validate_thread ~texts ~media_counts ~premium () with
     | Error errs ->
@@ -1906,187 +1907,33 @@ module Make_coordinated (Config : COORDINATED_CONFIG) = struct
         ensure_valid_token ~account_id
           (fun auth_ctx ->
             let total_requested = List.length texts in
-            let accumulated_warnings = ref [] in
-            
-            (* Helper to determine media type from MIME type *)
-            let media_type_of_mime mime_type =
-              if String.starts_with ~prefix:"video/" mime_type then Platform_types.Video
-              else if mime_type = "image/gif" then Platform_types.Gif
-              else Platform_types.Image
+            let items = List.mapi (fun i text ->
+              let media_urls = Option.value ~default:[] (List.nth_opt media_urls_per_post i) in
+              let alt_texts = Option.value ~default:[] (List.nth_opt alt_texts_per_post i) in
+              (text, media_items ~media_urls ~alt_texts)) texts
             in
-            
-            (* Helper to upload multiple media in sequence with alt text *)
-            let rec upload_media_seq urls_with_alt acc on_complete on_err =
-              match urls_with_alt with
-              | [] -> on_complete (List.rev acc)
-              | (url, alt_text) :: rest ->
-                  fetch_remote_media ~url
-                    (fun media_resp ->
-                      let mime_type = 
-                        List.assoc_opt "content-type" media_resp.headers 
-                        |> Option.value ~default:"image/jpeg"
-                      in
-                      let file_size = String.length media_resp.body in
-                      
-                      (* Validate media if requested *)
-                      let validation_result =
-                        if validate_media_before_upload then
-                          let media : Platform_types.post_media = {
-                            media_type = media_type_of_mime mime_type;
-                            mime_type = mime_type;
-                            file_size_bytes = file_size;
-                            width = None;
-                            height = None;
-                            duration_seconds = None;
-                            alt_text = alt_text;
-                          } in
-                          validate_media ~media
-                        else
-                          Ok ()
-                      in
-                      
-                      match validation_result with
-                      | Error errs ->
-                          on_result (Error_types.Failure (Error_types.Validation_error errs))
-                      | Ok () ->
-                          (* Upload with alt text - failures become warnings *)
-                          upload_media_with_mode ~auth_ctx ~media_data:media_resp.body ~mime_type ~alt_text
-                            (fun (media_id, alt_text_failed) -> 
-                              if alt_text_failed then
-                                accumulated_warnings := Error_types.Alt_text_failed media_id :: !accumulated_warnings;
-                              upload_media_seq rest (media_id :: acc) on_complete on_err)
-                            on_err)
-                    on_err
-            in
-            
-            (* Pair media URLs with alt text for each post *)
-            let padded_alt_texts = alt_texts_per_post @ List.init (max 0 (List.length media_urls_per_post - List.length alt_texts_per_post)) (fun _ -> []) in
-            let media_with_alt_per_post = List.map2 (fun media_urls alt_texts ->
-              List.mapi (fun i url ->
-                let alt_text = try List.nth alt_texts i with _ -> None in
-                (url, alt_text)
-              ) media_urls
-            ) media_urls_per_post padded_alt_texts in
-            
-            (* Post tweets in sequence with reply references *)
-            let rec post_tweets_seq texts_remaining media_remaining reply_to_id acc_ids =
-              match texts_remaining with
-              | [] -> 
-                  let result = { 
-                    Error_types.posted_ids = List.rev acc_ids; 
-                    failed_at_index = None;
-                    total_requested;
-                  } in
-                  if !accumulated_warnings = [] then
-                    on_result (Error_types.Success result)
-                  else
-                    on_result (Error_types.Partial_success { result; warnings = !accumulated_warnings })
-              | text :: rest_texts ->
-                  let current_media = match media_remaining with
-                    | media :: rest_media -> (media, rest_media)
-                    | [] -> ([], [])
+            let rec post_items index items reply_to_id posted_rev warnings =
+              match items with
+              | [] ->
+                  on_result (thread_completed_outcome ~warnings
+                    ~posted_ids:(List.rev posted_rev) ~total_requested)
+              | (text, media) :: rest ->
+                  let stop warnings error =
+                    on_result (thread_stopped_outcome ~warnings
+                      ~posted_ids:(List.rev posted_rev) ~total_requested ~index error)
                   in
-                  let (media_with_alt, next_media) = current_media in
-                  
-                  (* Upload media for this tweet *)
-                  let media_to_upload = List.filteri (fun i _ -> i < 4) media_with_alt in
-                  upload_media_seq media_to_upload []
-                    (fun media_ids ->
-                      (* Create tweet *)
-                      let url = Printf.sprintf "%s/tweets" twitter_api_base in
-                      
-                      let base_fields = [("text", `String text)] in
-                      let base_with_reply = match reply_to_id with
-                        | Some id -> ("reply", `Assoc [("in_reply_to_tweet_id", `String id)]) :: base_fields
-                        | None -> base_fields
-                      in
-                      let body_json = 
-                        if List.length media_ids > 0 then
-                          `Assoc (("media", `Assoc [
-                            ("media_ids", `List (List.map (fun id -> `String id) media_ids))
-                          ]) :: base_with_reply)
-                        else
-                          `Assoc base_with_reply
-                      in
-                      let body = Yojson.Basic.to_string body_json in
-                      
-                      let headers =
-                        ("Content-Type", "application/json")
-                        :: auth_ctx.make_auth_headers ~http_method:"POST" ~url:url
-                      in
-                      
-                      Config.Http.post ~headers ~body url
-                        (fun response ->
-                          if response.status >= 200 && response.status < 300 then
-                            try
-                              let json = Yojson.Basic.from_string response.body in
-                              let tweet_id = json
-                                |> Yojson.Basic.Util.member "data"
-                                |> Yojson.Basic.Util.member "id"
-                                |> Yojson.Basic.Util.to_string in
-                              record_post ();
-                              post_tweets_seq rest_texts next_media (Some tweet_id) (tweet_id :: acc_ids)
-                            with e ->
-                              let result = { 
-                                Error_types.posted_ids = List.rev acc_ids;
-                                failed_at_index = Some (total_requested - List.length texts_remaining);
-                                total_requested;
-                              } in
-                              if acc_ids = [] then
-                                on_result (Error_types.Failure (Error_types.Internal_error 
-                                  (Printf.sprintf "Failed to parse response: %s" (Printexc.to_string e))))
-                              else
-                                on_result (Error_types.Partial_success { 
-                                  result; 
-                                  warnings = !accumulated_warnings @ [Error_types.Enrichment_skipped 
-                                    (Printf.sprintf "Parse error: %s" (Printexc.to_string e))]
-                                })
-                          else
-                            let result = { 
-                              Error_types.posted_ids = List.rev acc_ids;
-                              failed_at_index = Some (total_requested - List.length texts_remaining);
-                              total_requested;
-                            } in
-                            let err = parse_api_error ~status_code:response.status ~body:response.body ~headers:response.headers in
-                            if acc_ids = [] then
-                              on_result (Error_types.Failure err)
-                            else
-                              on_result (Error_types.Partial_success { 
-                                result; 
-                                warnings = !accumulated_warnings @ [Error_types.Enrichment_skipped 
-                                  (Error_types.error_to_string err)]
-                              }))
-                        (fun err ->
-                          let result = { 
-                            Error_types.posted_ids = List.rev acc_ids;
-                            failed_at_index = Some (total_requested - List.length texts_remaining);
-                            total_requested;
-                          } in
-                          if acc_ids = [] then
-                            on_result (Error_types.Failure (Error_types.Network_error 
-                              (Error_types.Connection_failed err)))
-                          else
-                            on_result (Error_types.Partial_success { 
-                              result; 
-                              warnings = !accumulated_warnings @ [Error_types.Enrichment_skipped err]
-                            })))
-                    (fun err ->
-                      let result = { 
-                        Error_types.posted_ids = List.rev acc_ids;
-                        failed_at_index = Some (total_requested - List.length texts_remaining);
-                        total_requested;
-                      } in
-                      if acc_ids = [] then
-                        on_result (Error_types.Failure (Error_types.Network_error 
-                          (Error_types.Connection_failed err)))
-                      else
-                        on_result (Error_types.Partial_success { 
-                          result; 
-                          warnings = !accumulated_warnings @ [Error_types.Enrichment_skipped err]
-                        }))
+                  upload_media_items ~auth_ctx ~validate_media_before_upload media
+                    (fun (media_ids, item_warnings) ->
+                      let warnings = warnings @ item_warnings in
+                      create_tweet ~auth_ctx ~fields:[("text", `String text)] ~media_ids ?reply_to_id
+                        (function
+                          | Ok tweet_id ->
+                              post_items (index + 1) rest (Some tweet_id) (tweet_id :: posted_rev)
+                                warnings
+                          | Error error -> stop warnings error))
+                    (stop warnings)
             in
-            
-            post_tweets_seq texts media_with_alt_per_post None [])
+            post_items 0 items reply_to_id [] [])
           (fun err -> on_result (Error_types.Failure err))
   
   (** Delete a tweet
@@ -3007,7 +2854,7 @@ module Make_coordinated (Config : COORDINATED_CONFIG) = struct
                       upload_media_with_mode ~auth_ctx ~media_data:media_resp.body ~mime_type ~alt_text:None
                         (fun (media_id, _alt_text_failed) -> 
                           upload_media_seq rest (media_id :: acc) on_complete on_err)
-                        on_err)
+                        (fun err -> on_err (Error_types.error_to_string err)))
                     on_err
             in
             
@@ -3078,7 +2925,7 @@ module Make_coordinated (Config : COORDINATED_CONFIG) = struct
                       upload_media_with_mode ~auth_ctx ~media_data:media_resp.body ~mime_type ~alt_text:None
                         (fun (media_id, _alt_text_failed) -> 
                           upload_media_seq rest (media_id :: acc) on_complete on_err)
-                        on_err)
+                        (fun err -> on_err (Error_types.error_to_string err)))
                     on_err
             in
             

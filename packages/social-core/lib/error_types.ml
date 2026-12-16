@@ -71,6 +71,14 @@ type network_error =
   | Timeout
   | Dns_resolution_failed
   | Ssl_error of string
+  | Outcome_unknown of string
+      (** A non-idempotent write (creating a post) failed in transit, and the
+          SDK cannot tell whether the request reached the platform: the
+          HTTP client reported a timeout or a connection failure without a
+          response. The platform may have applied it. Retrying blindly can
+          apply it twice (two posts); check the platform first. Never
+          retryable by {!is_retryable}; {!classify_error} reports it as
+          [Permanent_failure] for that reason. *)
 
 (** {1 Unified Error Type} *)
 
@@ -96,6 +104,12 @@ type warning =
   | Media_resized                   (** Media was auto-resized *)
   | Enrichment_skipped of string    (** Generic enrichment failure *)
   | Generic_warning of { code: string; message: string; recoverable: bool }
+  | Thread_stopped of { index: int; error: error }
+      (** A thread stopped at item [index] (0-based) with the typed [error]
+          of that item; it accompanies a [thread_result] whose
+          [failed_at_index] is [Some index], so the caller can classify the
+          failure (retry, give up, or reconcile an [Outcome_unknown])
+          instead of reading a rendered message. *)
 
 (** {1 Result Types} *)
 
@@ -174,6 +188,8 @@ let network_error_to_string = function
   | Timeout -> "Request timed out"
   | Dns_resolution_failed -> "DNS resolution failed"
   | Ssl_error msg -> Printf.sprintf "SSL error: %s" msg
+  | Outcome_unknown msg ->
+      Printf.sprintf "No response received; the request may have been applied: %s" msg
 
 (** Convert any error to human-readable string *)
 let error_to_string = function
@@ -214,6 +230,8 @@ let warning_to_string = function
       Printf.sprintf "Enrichment skipped: %s" reason
   | Generic_warning { code; message; _ } ->
       Printf.sprintf "%s: %s" code message
+  | Thread_stopped { index; error } ->
+      Printf.sprintf "Thread stopped at item %d: %s" (index + 1) (error_to_string error)
 
 (** {1 Error Classification} *)
 
@@ -222,12 +240,13 @@ let warning_to_string = function
 type error_kind =
   | Auth_failure       (** Account needs reconnection — token revoked/expired/invalid *)
   | Transient_failure  (** Worth retrying — network, rate limit, server 5xx *)
-  | Permanent_failure  (** Non-recoverable — validation, duplicate, policy violation *)
+  | Permanent_failure  (** Not worth retrying as is — validation, duplicate, policy violation, or a write whose outcome is unknown ([Network_error Outcome_unknown]: retrying could apply it twice) *)
 
 (** Classify an error into auth/transient/permanent *)
 let classify_error = function
   | Auth_error _ -> Auth_failure
   | Rate_limited _ -> Transient_failure
+  | Network_error (Outcome_unknown _) -> Permanent_failure
   | Network_error _ -> Transient_failure
   | Api_error { status_code; _ } when status_code >= 500 -> Transient_failure
   | _ -> Permanent_failure
@@ -243,6 +262,7 @@ let is_retryable = function
 let get_retry_delay = function
   | Rate_limited { retry_after_seconds = Some secs; _ } -> Some secs
   | Rate_limited _ -> Some 60  (* Default 1 minute *)
+  | Network_error (Outcome_unknown _) -> None
   | Network_error _ -> Some 5  (* Quick retry for network issues *)
   | Api_error { status_code; _ } when status_code >= 500 -> Some 30
   | _ -> None
