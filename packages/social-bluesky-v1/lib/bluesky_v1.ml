@@ -1918,7 +1918,8 @@ module Make_internal (Config : COORDINATED_CONFIG) (Options : OPTIONS)
              new thread.
       @param on_result Callback receiving the outcome. When a post after
              the first fails, the outcome is [Partial_success] with
-             [failed_at_index = Some i] and the posts that went out.
+             [failed_at_index = Some i], the posts that went out, and a
+             final [Thread_stopped { index = i; error }] warning.
   *)
   let post_thread_impl ~account_id ~texts ~media_urls_per_post ?(alt_texts_per_post=[]) ?(widths_per_post=[]) ?(heights_per_post=[]) ?(skip_enrichments=false) ?(validate_media_before_upload=false) ?(reply_to : reply_ref option) on_result =
     (* Validate entire thread upfront *)
@@ -1992,20 +1993,22 @@ module Make_internal (Config : COORDINATED_CONFIG) (Options : OPTIONS)
                         (posted :: acc_refs)
                   | Error_types.Failure err ->
                       (* Thread failed mid-way - return partial result *)
+                      let index = total_requested - List.length remaining_texts in
                       let result = {
                         posted_refs = List.rev acc_refs;
-                        failed_at_index = Some (total_requested - List.length remaining_texts);
+                        failed_at_index = Some index;
                         total_requested;
                       } in
                       if acc_refs = [] then
                         (* No posts succeeded - this is a full failure *)
                         on_result (Error_types.Failure err)
                       else
-                        (* Some posts succeeded - partial success with the error info in warnings *)
+                        (* Some posts succeeded: partial success, the typed
+                           error of the item that stopped it last. *)
                         on_result (Error_types.Partial_success {
                           result;
                           warnings = !accumulated_warnings @ [
-                            Error_types.Enrichment_skipped (Error_types.error_to_string err)
+                            Error_types.Thread_stopped { index; error = err }
                           ]
                         }))
 

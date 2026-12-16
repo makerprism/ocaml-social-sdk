@@ -129,7 +129,77 @@ let test_timeout_closes_connection ~send_headers () =
          Lwt_unix.with_timeout 1.0 (fun () -> server))
        (fun () -> Lwt_unix.close fd))
 
+(* A port nothing listens on: bind an ephemeral port, then close it. *)
+let closed_port_url () =
+  let* fd, url = listen () in
+  let* () = Lwt_unix.close fd in
+  Lwt.return url
+
+let test_refused_connection_is_not_sent () =
+  Lwt_main.run
+    (let* url = closed_port_url () in
+     let* outcome = request (fun url -> Fast.post ~body:"x" url) url in
+     (match outcome with
+      | Error msg ->
+          (match Social_transport_failure.classify msg with
+           | Social_transport_failure.Not_sent _ -> ()
+           | Social_transport_failure.Maybe_sent other ->
+               failwith ("a refused connect must be not-sent: " ^ other))
+      | Ok _ -> failwith "nothing listens on the port");
+     print_endline "ok: a refused connection is reported as never sent";
+     Lwt.return_unit)
+
+(* Cohttp never fails a request queued on a connection whose connect
+   failed; without a deadline that request used to hang forever. *)
+let test_refused_connection_fails_without_deadline () =
+  Lwt_main.run
+    (let* url = closed_port_url () in
+     let* outcome =
+       Lwt_unix.with_timeout 5.0 (fun () ->
+           request (fun url -> Social_lwt.Cohttp_client.Make.post ~body:"x" url) url)
+     in
+     (match outcome with
+      | Error _ -> ()
+      | Ok _ -> failwith "nothing listens on the port");
+     print_endline "ok: a refused connection fails promptly without a deadline";
+     Lwt.return_unit)
+
+let test_unresolvable_host_is_not_sent () =
+  Lwt_main.run
+    (let* outcome =
+       request (fun url -> Fast.post ~body:"x" url) "http://host.invalid/"
+     in
+     (match outcome with
+      | Error msg ->
+          (match Social_transport_failure.classify msg with
+           | Social_transport_failure.Not_sent _ -> ()
+           | Social_transport_failure.Maybe_sent other ->
+               failwith ("a failed name lookup must be not-sent: " ^ other))
+      | Ok _ -> failwith ".invalid never resolves");
+     print_endline "ok: an unresolvable host is reported as never sent";
+     Lwt.return_unit)
+
+(* The request went out and nothing came back: that must stay "maybe sent". *)
+let test_timeout_is_maybe_sent () =
+  Lwt_main.run
+    (let* fd, url = listen () in
+     let* outcome = request (fun url -> Fast.post ~body:"x" url) url in
+     let* () = Lwt_unix.close fd in
+     (match outcome with
+      | Error msg ->
+          (match Social_transport_failure.classify msg with
+           | Social_transport_failure.Maybe_sent _ -> ()
+           | Social_transport_failure.Not_sent _ ->
+               failwith "a timeout after connecting may have been sent")
+      | Ok _ -> failwith "a silent server must time out");
+     print_endline "ok: a timeout is reported as maybe sent";
+     Lwt.return_unit)
+
 let () =
+  test_refused_connection_is_not_sent ();
+  test_refused_connection_fails_without_deadline ();
+  test_unresolvable_host_is_not_sent ();
+  test_timeout_is_maybe_sent ();
   test_timeout_closes_connection ~send_headers:false ();
   test_timeout_closes_connection ~send_headers:true ();
   test_timeout_fires_on_a_silent_server ();

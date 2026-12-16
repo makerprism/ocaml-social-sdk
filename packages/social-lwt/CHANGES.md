@@ -1,5 +1,6 @@
 # Unreleased
 
+- `Cohttp_client` waits for the connection to be up before sending, and reports a failure before that point (name resolution, TCP connect, TLS handshake) with `Social_transport_failure.not_sent_message`, so a caller can tell a request that never left from one that may have been applied. Fixes a request on a refused connection hanging until the deadline (forever with `Make`): Cohttp never failed requests queued on a connection whose connect failed.
 - **Breaking:** `Lwt_adapter.Config_to_lwt` no longer wraps `encrypt` / `decrypt`: `Social_core.CONFIG` dropped those obligations because no SDK operation calls them.
 
 # Changelog

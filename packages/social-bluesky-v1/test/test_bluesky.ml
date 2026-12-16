@@ -4903,9 +4903,13 @@ let test_post_thread_refs_partial_failure_keeps_typed_refs () =
     (fun outcome -> result := Some outcome);
   fail_create_record_from := 0;
   (match !result with
-   | Some (Error_types.Partial_success { result = thread; warnings = _ }) ->
+   | Some (Error_types.Partial_success { result = thread; warnings }) ->
        assert (List.length thread.posted_refs = 1);
        assert (thread.failed_at_index = Some 1);
+       (* The stop is the typed Thread_stopped, last. *)
+       (match List.rev warnings with
+        | Error_types.Thread_stopped { index = 1; error = _ } :: _ -> ()
+        | _ -> failwith "a stopped thread must end with Thread_stopped");
        assert (thread.total_requested = 2);
        assert (
          List.for_all

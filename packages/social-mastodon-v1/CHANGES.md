@@ -1,5 +1,7 @@
 # Unreleased
 
+- `post_thread` takes `?reply_to_id` (a status id; `Entities.status_id_of_url` reads it from a `posted_ids` URL): the first status replies to it, so a thread that stopped can be resumed in place with the remaining texts.
+- **Breaking:** a thread that stopped after posting reports the typed `Thread_stopped { index; error }` warning (social-core) instead of `Generic_warning { code = "thread_incomplete"; _ }`. A status create answered with an HTTP error now carries the error `parse_api_error` gives (was `Api_error` with status 0 and the rendered body), and a transport failure is `Network_error (Connection_failed _)`. Media failures keep their previous shape.
 - Add `Entities.status.media` (`Social_reply_media.t list`, empty when absent) for reply attachments. Literal record constructors must add `media = []`; existing readers and method signatures are unchanged. Status reads (including context ancestors/descendants, notifications and reblogs) normalize `media_attachments`: image → `Image`, video → `Video`, gifv → `Animated`, audio/unknown → `Other`. Images prefer `url`; other items use `preview_url`. Original URLs, descriptions and `meta.original` dimensions are preserved when supplied. An `Other` preview is provider-defined and is not guaranteed to be an image (audio previews may be audio).
 - `CONFIG` inherits the social-core change: `encrypt` / `decrypt` are no longer required members (no SDK operation called them). Configurations that still define them keep compiling.
 

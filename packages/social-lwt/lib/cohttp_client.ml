@@ -21,6 +21,10 @@ end
 let timeout_message seconds =
   Printf.sprintf "Request timed out after %gs" seconds
 
+(* The connection never came up (the stage that failed, and why), so no
+   request bytes were written. *)
+exception Not_connected of string * exn
+
 (** Cohttp-based HTTP client that implements the CPS interface, with a
     per-request deadline from [Options]. *)
 module Make_with_options (Options : OPTIONS) = struct
@@ -37,9 +41,16 @@ module Make_with_options (Options : OPTIONS) = struct
     let* body_str = Cohttp_lwt.Body.to_string body in
     Lwt.return (resp, body_str)
 
+  (* A failure before the connection was up (name resolution, TCP connect,
+     TLS handshake) proves no request bytes were written. Anything later (a
+     timeout, a reset after connecting) may come after the request went
+     out. *)
   let error_message ~deadline exn =
     match deadline, exn with
     | Some seconds, Lwt_unix.Timeout -> timeout_message seconds
+    | (Some _ | None), Not_connected (stage, cause) ->
+        Social_transport_failure.not_sent_message
+          (Printf.sprintf "%s failed: %s" stage (Printexc.to_string cause))
     | (Some _ | None), _ -> Printexc.to_string exn
 
   (* [on_success] runs inside the handler, as it always has: an exception
@@ -56,14 +67,34 @@ module Make_with_options (Options : OPTIONS) = struct
         Lwt.return (on_success (to_response resp body_str)))
       (fun exn -> Lwt.return (on_error (error_message ~deadline exn)))
 
+  (* Wait for the connection to be up before queueing the request: a
+     connection whose connect fails never fails the requests queued on it
+     (Cohttp's [create] leaves them pending), so a refused connect would
+     hang until the deadline, or forever without one. A connection still
+     being set up when the deadline cancels us is closed once it is up. *)
+  let connect ~ctx endpoint =
+    let connecting =
+      Lwt.apply (fun () -> Cohttp_lwt_unix.Connection.connect ~ctx endpoint) ()
+    in
+    Lwt.catch
+      (fun () -> Lwt.protected connecting)
+      (function
+        | Lwt.Canceled ->
+            Lwt.on_success connecting Cohttp_lwt_unix.Connection.close;
+            Lwt.fail Lwt.Canceled
+        | cause -> Lwt.fail (Not_connected ("connect", cause)))
+
   (* Protect the uncancellable Cohttp request so cancellation reaches our
-     finalizer, including when the peer stalls before headers or mid-body.
-     [create] gives us ownership even during connection establishment. *)
+     finalizer, including when the peer stalls before headers or mid-body. *)
   let owned_request ~headers ?(body = `Empty) meth uri () =
     let module Connection = Cohttp_lwt_unix.Connection in
     let ctx = Lazy.force Cohttp_lwt_unix.Net.default_ctx in
-    let* endpoint = Cohttp_lwt_unix.Net.resolve ~ctx uri in
-    let connection = Connection.create ~ctx endpoint in
+    let* endpoint =
+      Lwt.catch
+        (fun () -> Cohttp_lwt_unix.Net.resolve ~ctx uri)
+        (fun cause -> Lwt.fail (Not_connected ("name resolution", cause)))
+    in
+    let* connection = connect ~ctx endpoint in
     Lwt.finalize
       (fun () ->
         let* resp, body_str =

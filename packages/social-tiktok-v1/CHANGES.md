@@ -1,4 +1,5 @@
 # Unreleased
+- **Breaking:** a thread that stopped after posting reports the typed `Thread_stopped { index; error }` warning (social-core) instead of `Generic_warning { code = "thread_incomplete"; _ }`.
 - `CONFIG` inherits the social-core change: `encrypt` / `decrypt` are no longer required members (no SDK operation called them). Configurations that still define them keep compiling.
 
 

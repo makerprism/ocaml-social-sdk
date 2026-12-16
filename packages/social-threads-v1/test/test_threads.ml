@@ -3285,9 +3285,50 @@ let test_post_thread_partial_failure () =
           assert (result.Error_types.posted_ids = [ "post-1" ]);
           assert (result.failed_at_index = Some 1);
           assert (result.total_requested = 2);
-          assert (List.length warnings = 1);
+          (match warnings with
+           | [ Error_types.Thread_stopped { index = 1; error = Error_types.Api_error _ } ] -> ()
+           | _ -> failwith "a stopped thread must report a typed Thread_stopped");
           print_endline "ok: post thread partial"
       | _ -> failwith "expected partial success for post_thread failure")
+
+(* Resuming a stopped thread: the first remaining post replies to the last
+   post that went out, and the rest chain under it. *)
+let test_post_thread_resumes_under_reply_to_id () =
+  Mock_config.reset ();
+  Mock_config.credentials_store :=
+    [
+      ( "acct-1",
+        {
+          access_token = "access-xyz";
+          refresh_token = None;
+          expires_at = None;
+          auth_type = Bearer;
+          scope = None;
+        } );
+    ];
+  Mock_http.set_responses
+    [
+      { status = 200; headers = []; body = "{\"id\":\"user-1\"}" };
+      { status = 200; headers = []; body = "{\"id\":\"container-2\"}" };
+      { status = 200; headers = []; body = "{\"id\":\"post-2\"}" };
+      { status = 200; headers = []; body = "{\"id\":\"container-3\"}" };
+      { status = 200; headers = []; body = "{\"id\":\"post-3\"}" };
+    ];
+  Threads.post_thread
+    ~account_id:"acct-1"
+    ~texts:[ "two"; "three" ]
+    ~media_urls_per_post:[ []; [] ]
+    ~reply_to_id:"post-1"
+    (function
+      | Error_types.Success result ->
+          assert (result.Error_types.posted_ids = [ "post-2"; "post-3" ]);
+          (match List.rev !Mock_http.requests with
+           | [ _; (_, _, _, create_2_body); _; (_, _, _, create_3_body); _ ] ->
+               assert (string_contains create_2_body "reply_to_id=post-1");
+               assert (string_contains create_3_body "reply_to_id=post-2")
+           | _ -> failwith "unexpected request sequence for a resumed thread");
+          print_endline "ok: post thread resumes under reply_to_id"
+      | _ -> failwith "expected the resumed thread to post")
 
 let test_post_thread_first_item_failure () =
   Mock_config.reset ();
@@ -5592,6 +5633,7 @@ let () =
   test_post_thread_idempotency_key_trimmed_suffixes ();
   test_post_thread_reply_control_forwarded ();
   test_post_thread_partial_failure ();
+  test_post_thread_resumes_under_reply_to_id ();
   test_post_thread_first_item_failure ();
   test_post_thread_rejects_extra_media_entries ();
   test_post_thread_rejects_extra_empty_media_entries ();

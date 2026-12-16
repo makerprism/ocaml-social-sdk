@@ -3166,6 +3166,16 @@ module Make (Config : CONFIG) = struct
       
       @param validate_media_before_upload When true, validates each media file after download.
              Default: false
+      @param reply_to_id Status id the first status replies to; the rest
+             chain under it. Resumes a thread that stopped: pass the id of
+             the last status that went out ({!Entities.status_id_of_url}
+             reads it from the URL in [posted_ids]) and only the remaining
+             texts. Default: the first status starts a new thread.
+
+      [posted_ids] are status URLs. When a status after the first fails,
+      the outcome is [Partial_success] with [failed_at_index = Some i], the
+      statuses that went out, and a [Thread_stopped { index = i; error }]
+      warning.
   *)
   let post_thread 
       ~account_id 
@@ -3176,6 +3186,7 @@ module Make (Config : CONFIG) = struct
       ?(sensitive=false)
       ?(spoiler_text=None)
       ?(validate_media_before_upload=false)
+      ?reply_to_id
       on_result =
     (* Minimal pre-validation only; enforce instance-specific limits after resolving instance config. *)
     let media_counts = List.map List.length media_urls_per_post in
@@ -3290,7 +3301,7 @@ module Make (Config : CONFIG) = struct
                 } in
                 on_result (Error_types.Success thread_result)
             | (text, media_urls, alt_texts) :: rest ->
-                let on_post_error err_msg =
+                let on_post_failure error =
                   let thread_result = {
                     Error_types.posted_ids = List.rev acc;
                     failed_at_index = Some post_index;
@@ -3300,17 +3311,21 @@ module Make (Config : CONFIG) = struct
                     (* Partial success - some posts were made *)
                     on_result (Error_types.Partial_success { 
                       result = thread_result; 
-                      warnings = [Error_types.Generic_warning { code = "thread_incomplete"; message = err_msg; recoverable = false }]
+                      warnings = [Error_types.Thread_stopped { index = post_index; error }]
                     })
                   else
                     (* Complete failure - no posts made *)
-                    on_result (Error_types.Failure (Error_types.Api_error {
-                      status_code = 0;
-                      message = err_msg;
-                      platform = Platform_types.Mastodon;
-                      raw_response = None;
-                      request_id = None;
-                    }))
+                    on_result (Error_types.Failure error)
+                in
+                (* Media failures arrive as text, as before. *)
+                let on_post_error err_msg =
+                  on_post_failure (Error_types.Api_error {
+                    status_code = 0;
+                    message = err_msg;
+                    platform = Platform_types.Mastodon;
+                    raw_response = None;
+                    request_id = None;
+                  })
                 in
                 (* Upload media for this post *)
                 upload_post_media media_urls alt_texts
@@ -3377,14 +3392,17 @@ module Make (Config : CONFIG) = struct
                             (* Continue with next status in thread, use ID for reply but accumulate URLs *)
                             post_statuses_seq rest (post_index + 1) (Some status_id) (status_url :: acc)
                           with e ->
-                            on_post_error (Printf.sprintf "Failed to parse response: %s" (Printexc.to_string e))
+                            on_post_failure (Error_types.Internal_error
+                              (Printf.sprintf "Failed to parse response: %s" (Printexc.to_string e)))
                         else
-                          on_post_error (Printf.sprintf "Mastodon API error (%d): %s" response.status response.body))
-                      on_post_error)
+                          on_post_failure (parse_api_error ~headers:response.headers
+                            ~status_code:response.status ~response_body:response.body))
+                      (fun err ->
+                        on_post_failure (Error_types.Network_error (Error_types.Connection_failed err))))
                   on_post_error
           in
           
-          post_statuses_seq posts_with_media_and_alt 0 None [])
+          post_statuses_seq posts_with_media_and_alt 0 reply_to_id [])
           )
       (fun err -> on_result (Error_types.Failure err))
   

@@ -1404,6 +1404,78 @@ let test_reply_to_status_different_prefix_user () =
         assert false));
   assert !success_called
 
+(* Statuses posted through the scripted client: the request bodies, and how
+   many creates to accept before answering 503. *)
+let scripted_status_bodies : string list ref = ref []
+let scripted_fail_on_create = ref 0
+
+module Scripted_http : Social_core.HTTP_CLIENT = struct
+  let get = Mock_http.get
+
+  let post ?headers ?body url on_success on_error =
+    if String.ends_with ~suffix:"api/v1/statuses" url then begin
+      scripted_status_bodies := !scripted_status_bodies @ [ Option.value ~default:"" body ];
+      let n = List.length !scripted_status_bodies in
+      if n = !scripted_fail_on_create then
+        on_success { Social_core.status = 503; headers = [];
+                     body = {|{"error":"Service Unavailable"}|} }
+      else
+        on_success { Social_core.status = 200; headers = [];
+                     body = Printf.sprintf {|{"id":"%d","url":"https://mastodon.social/@user/%d"}|} (100 + n) (100 + n) }
+    end else Mock_http.post ?headers ?body url on_success on_error
+
+  let post_multipart = Mock_http.post_multipart
+  let put = Mock_http.put
+  let delete = Mock_http.delete
+end
+
+module Mastodon_scripted = Social_mastodon_v1.Make (struct
+  include Mock_config
+  module Http = Scripted_http
+end)
+
+let reset_scripted_statuses ~fail_on_create =
+  scripted_status_bodies := [];
+  scripted_fail_on_create := fail_on_create
+
+(** Test: a thread that stops reports the statuses that went out and a typed
+    Thread_stopped *)
+let test_partial_thread_reports_typed_stop () =
+  Printf.printf "Test: Partial thread reports a typed stop... ";
+  reset_scripted_statuses ~fail_on_create:2;
+  let outcome = ref None in
+  Mastodon_scripted.post_thread ~account_id:"test_account"
+    ~texts:[ "one"; "two"; "three" ] ~media_urls_per_post:[ []; []; [] ]
+    (fun o -> outcome := Some o);
+  (match !outcome with
+   | Some (Error_types.Partial_success { result; warnings }) ->
+       assert (result.Error_types.posted_ids = [ "https://mastodon.social/@user/101" ]);
+       assert (result.failed_at_index = Some 1);
+       (match warnings with
+        | [ Error_types.Thread_stopped { index = 1; error = Error_types.Api_error { status_code = 503; _ } } ] -> ()
+        | _ -> failwith "expected a typed Thread_stopped with the 503")
+   | _ -> failwith "expected a partial success");
+  assert (List.length !scripted_status_bodies = 2);
+  Printf.printf "✓\n"
+
+(** Test: a resumed thread replies to the given status, then chains *)
+let test_thread_resumes_under_reply_to_id () =
+  Printf.printf "Test: Thread resumes under reply_to_id... ";
+  reset_scripted_statuses ~fail_on_create:0;
+  let outcome = ref None in
+  Mastodon_scripted.post_thread ~account_id:"test_account"
+    ~texts:[ "two"; "three" ] ~media_urls_per_post:[ []; [] ] ~reply_to_id:"55"
+    (fun o -> outcome := Some o);
+  (match !outcome with
+   | Some (Error_types.Success result) -> assert (List.length result.Error_types.posted_ids = 2)
+   | _ -> failwith "expected the resumed thread to post");
+  (match !scripted_status_bodies with
+   | [ first; second ] ->
+       assert (string_contains first {|"in_reply_to_id":"55"|});
+       assert (string_contains second {|"in_reply_to_id":"101"|})
+   | _ -> failwith "expected two status creates");
+  Printf.printf "✓\n"
+
 (** Run all tests *)
 let () =
   Printf.printf "\n=== Mastodon Provider Tests ===\n\n";
@@ -1414,6 +1486,8 @@ let () =
   test_post_status_with_options ();
   test_post_thread ();
   test_thread_with_media ();
+  test_partial_thread_reports_typed_stop ();
+  test_thread_resumes_under_reply_to_id ();
   test_post_with_language ();
   test_post_with_content_warning ();
   test_post_with_poll ();

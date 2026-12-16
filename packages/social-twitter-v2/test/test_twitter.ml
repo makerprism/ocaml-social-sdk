@@ -1925,7 +1925,9 @@ module Mock_http_invalid_media_post : Social_core.HTTP_CLIENT = struct
     on_success {
       Social_core.status = 400;
       headers = [("content-type", "application/json")];
-      body = {|{"detail":"Invalid media ID"}|};
+      (* X's answer to an unusable media id: the problem names the
+         media.media_ids parameter. *)
+      body = {|{"errors":[{"parameters":{"media.media_ids":["invalid_media_1"]},"message":"Your media IDs are invalid."}],"title":"Invalid Request","detail":"One or more parameters to your request was invalid.","type":"https://api.twitter.com/2/problems/invalid-request"}|};
     }
 
   let post_multipart ?headers:_ ~parts:_ _url on_success _on_error =
@@ -6727,8 +6729,10 @@ module Mock_http_scripted : Social_core.HTTP_CLIENT = struct
   let post ?headers:_ ?body url on_success on_error =
     let body = Option.value ~default:"" body in
     scripted_requests := !scripted_requests @ [("POST", url, body)];
+    (* Like Cohttp_client: an exception from the success continuation is
+       handed to the error continuation. *)
     match !scripted_post ~url ~body with
-    | Ok response -> on_success response
+    | Ok response -> (try on_success response with exn -> on_error (Printexc.to_string exn))
     | Error message -> on_error message
 
   let post_multipart ?headers:_ ~parts:_ url on_success _on_error =
@@ -6821,6 +6825,9 @@ let test_blank_alt_text_skips_metadata_request () =
   assert (scripted_requests_to "/media/metadata" = []);
   assert (Twitter_scripted.normalize_alt_text (Some "  a cat  ") = Some "a cat");
   assert (Twitter_scripted.normalize_alt_text (Some " ") = None);
+  (* The rule is reachable without an instance. *)
+  assert (Social_twitter_v2.normalize_alt_text (Some " a ") = Some "a");
+  assert (Social_twitter_v2.normalize_alt_text None = None);
   print_endline "✓ Whitespace-only alt text sends no /2/media/metadata request"
 
 let test_upload_media_from_url_returns_reusable_id () =
@@ -6851,6 +6858,91 @@ let test_create_with_expired_media_id_is_resource_not_found () =
        assert (string_contains what "media_old")
    | _ -> failwith "a 400 naming the media of attached ids must be Resource_not_found");
   print_endline "✓ Create with an expired media id is Resource_not_found"
+
+(* A 400 that merely says "media" somewhere is not an expired id: only the
+   [media.media_ids] parameter is. *)
+let test_create_400_mentioning_media_text_is_not_expired_media () =
+  reset_script (fun ~url ~body:_ ->
+    if string_contains url "/tweets" then
+      scripted_json 400
+        {|{"title":"Invalid Request","detail":"Text and media may not both be empty.","type":"https://api.twitter.com/2/problems/invalid-request"}|}
+    else scripted_json 200 "{}");
+  let result = ref None in
+  Twitter_scripted.post_single_with_media_ids ~account_id:"a" ~text:"hi" ~media_ids:["media_1"]
+    (fun o -> result := Some o);
+  (match !result with
+   | Some (Error_types.Failure (Error_types.Api_error { status_code = 400; _ })) -> ()
+   | _ -> failwith "a 400 that does not name media.media_ids stays Api_error 400");
+  print_endline "✓ A 400 without the media.media_ids parameter is not an expired media id"
+
+let test_create_not_sent_is_retryable_connection_failure () =
+  reset_script (fun ~url ~body:_ ->
+    if string_contains url "/tweets" then
+      Error (Social_transport_failure.not_sent_message "connect failed: ECONNREFUSED")
+    else scripted_json 200 "{}");
+  let result = ref None in
+  Twitter_scripted.post_single_with_media_ids ~account_id:"a" ~text:"hi" ~media_ids:[]
+    (fun o -> result := Some o);
+  (match !result with
+   | Some (Error_types.Failure (Error_types.Network_error (Error_types.Connection_failed _) as err)) ->
+       assert (Error_types.is_retryable err)
+   | _ -> failwith "a create that never left must be a retryable Connection_failed");
+  print_endline "✓ A create that never left is a retryable Connection_failed, not Outcome_unknown"
+
+(* The continuation raises after the tweet was created; the client hands
+   that exception to the error continuation. The create must not report a
+   second, Outcome_unknown outcome. *)
+let test_create_continuation_fires_once_when_downstream_raises () =
+  reset_script (fun ~url ~body:_ ->
+    if string_contains url "/tweets" then scripted_json 201 {|{"data":{"id":"tweet_1"}}|}
+    else scripted_json 200 "{}");
+  let outcomes = ref [] in
+  Twitter_scripted.post_single_with_media_ids ~account_id:"a" ~text:"hi" ~media_ids:[]
+    (fun o ->
+      outcomes := o :: !outcomes;
+      failwith "downstream bug");
+  (match !outcomes with
+   | [ Error_types.Success "tweet_1" ] -> ()
+   | _ -> failwith "on_result must fire exactly once, with the created tweet");
+  print_endline "✓ A downstream exception is not reported as the create's outcome"
+
+let media_upload_answer status body =
+  reset_script (fun ~url ~body:_ ->
+    if string_contains url "/media/upload" then
+      Ok { Social_core.status; headers = []; body }
+    else scripted_json 201 {|{"data":{"id":"tweet_1"}}|});
+  let result = ref None in
+  Twitter_scripted.post_single ~account_id:"a" ~text:"hi"
+    ~media_urls:["https://example.com/a.png"] (fun o -> result := Some o);
+  match !result with
+  | Some (Error_types.Failure error) -> error
+  | _ -> failwith "a refused media upload must fail the post"
+
+let test_media_auth_errors_need_a_json_credential_statement () =
+  (* JSON statements about the token or grant are credential evidence. *)
+  (match media_upload_answer 401 {|{"title":"Unauthorized","detail":"Unauthorized","type":"about:blank","status":401}|} with
+   | Error_types.Auth_error Error_types.Token_invalid -> ()
+   | _ -> failwith "a JSON 401 is Token_invalid");
+  (match media_upload_answer 403 {|{"title":"Forbidden","detail":"Forbidden","type":"about:blank","status":403}|} with
+   | Error_types.Auth_error (Error_types.Insufficient_permissions _) -> ()
+   | _ -> failwith "a JSON Forbidden 403 is Insufficient_permissions");
+  (* An HTML page from an edge block says nothing about the token. *)
+  (match media_upload_answer 403 "<html><body>Access denied</body></html>" with
+   | Error_types.Internal_error _ -> ()
+   | _ -> failwith "a non-JSON 403 is not credential evidence");
+  (match media_upload_answer 401 "<html>Unauthorized</html>" with
+   | Error_types.Internal_error _ -> ()
+   | _ -> failwith "a non-JSON 401 is not credential evidence");
+  (* Tier and usage-cap problems are limits on the app. *)
+  (match media_upload_answer 403
+     {|{"title":"Client Forbidden","detail":"This request must be made using an approved developer account that is enrolled in the requested endpoint.","reason":"client-not-enrolled","type":"https://api.twitter.com/2/problems/client-forbidden"}|} with
+   | Error_types.Rate_limited _ -> ()
+   | _ -> failwith "a client-forbidden 403 is an app limit");
+  (match media_upload_answer 403
+     {|{"title":"Forbidden","detail":"You currently have access to a subset of X API V2 endpoints and limited v1.1 endpoints only.","type":"about:blank","status":403}|} with
+   | Error_types.Rate_limited _ -> ()
+   | _ -> failwith "an access-tier 403 is an app limit");
+  print_endline "✓ Media 401/403 is credential evidence only as a JSON auth/permission statement"
 
 let thread_script ?(prefix = "t") ~fail_on_create () =
   let creates = ref 0 in
@@ -6933,6 +7025,10 @@ let () =
   test_blank_alt_text_skips_metadata_request ();
   test_upload_media_from_url_returns_reusable_id ();
   test_create_with_expired_media_id_is_resource_not_found ();
+  test_create_400_mentioning_media_text_is_not_expired_media ();
+  test_create_not_sent_is_retryable_connection_failure ();
+  test_create_continuation_fires_once_when_downstream_raises ();
+  test_media_auth_errors_need_a_json_credential_statement ();
   test_partial_thread_reports_typed_stop ();
   test_thread_resume_replies_to_given_tweet ();
   test_post_thread_media_failure_mid_thread_keeps_posted_ids ();

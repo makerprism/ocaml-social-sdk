@@ -2584,7 +2584,7 @@ module Make_coordinated (Config : COORDINATED_CONFIG) = struct
                       if List.length acc > 0 then
                         on_result (Error_types.Partial_success { 
                           result = thread_result;
-                          warnings = [Error_types.Generic_warning { code = "thread_incomplete"; message = Error_types.error_to_string err; recoverable = false }]
+                          warnings = [Error_types.Thread_stopped { index = post_index; error = err }]
                         })
                       else
                         on_result (Error_types.Failure err))

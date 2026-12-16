@@ -74,11 +74,18 @@ type network_error =
   | Outcome_unknown of string
       (** A non-idempotent write (creating a post) failed in transit, and the
           SDK cannot tell whether the request reached the platform: the
-          HTTP client reported a timeout or a connection failure without a
-          response. The platform may have applied it. Retrying blindly can
-          apply it twice (two posts); check the platform first. Never
-          retryable by {!is_retryable}; {!classify_error} reports it as
-          [Permanent_failure] for that reason. *)
+          HTTP client reported a timeout or a reset without a response, and
+          did not mark the failure as never sent
+          ({!Social_transport_failure}). The platform may have applied it.
+          Retrying blindly can apply it twice (two posts); check the
+          platform first. Never retryable by {!is_retryable};
+          {!classify_error} reports it as [Permanent_failure] for that
+          reason.
+
+          Currently emitted only by social-twitter-v2 (POST /2/tweets).
+          Other packages still report their transport failures as
+          [Connection_failed]; they may adopt this constructor for their
+          non-idempotent writes. *)
 
 (** {1 Unified Error Type} *)
 

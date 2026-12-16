@@ -415,6 +415,15 @@ module OAuth = struct
   end
 end
 
+(** Alt text as it is sent: trimmed, and [None] when nothing but whitespace
+    is left, so a blank alt text never costs a POST /2/media/metadata
+    request. A caller that stores or compares alt text (to reuse an upload,
+    say) normalizes with this to agree with what the SDK sends. *)
+let normalize_alt_text alt_text =
+  match Option.map String.trim alt_text with
+  | Some "" | None -> None
+  | Some _ as trimmed -> trimmed
+
 (** Configuration module type for Twitter provider *)
 module type CONFIG = sig
   module Http : HTTP_CLIENT
@@ -1317,6 +1326,77 @@ module Make_coordinated (Config : COORDINATED_CONFIG) = struct
   let media_transport_error err =
     Error_types.Network_error (Error_types.Connection_failed err)
 
+  let string_mentions ~needle haystack =
+    match Str.search_forward (Str.regexp_string needle) haystack 0 with
+    | _ -> true
+    | exception Not_found -> false
+
+  (* The first characters of a body, for an error message. *)
+  let body_excerpt body =
+    if String.length body <= 200 then body else String.sub body 0 200 ^ "..."
+
+  let json_field name = function
+    | `Assoc fields -> List.assoc_opt name fields
+    | _ -> None
+
+  let json_string_field name json =
+    match json_field name json with
+    | Some (`String value) -> value
+    | Some _ | None -> ""
+
+  (* A 403 problem about the app's access tier or usage cap (X's
+     [client-forbidden] and [usage-capped] problem types, or a detail that
+     talks about tiers, limits or enrollment). It says nothing about the
+     account's token: another account on the same app gets the same answer. *)
+  let is_app_limit_problem json =
+    let problem_type = json_string_field "type" json in
+    let text =
+      String.lowercase_ascii
+        (String.concat " "
+           [ json_string_field "title" json; json_string_field "detail" json;
+             json_string_field "reason" json ])
+    in
+    String.ends_with ~suffix:"/client-forbidden" problem_type
+    || String.ends_with ~suffix:"/usage-capped" problem_type
+    || List.exists
+         (fun needle -> string_mentions ~needle text)
+         [ "tier"; "limit"; "usage cap"; "enrolled"; "access level"; "subset of x api" ]
+
+  let unreadable_media_auth_error ~status_code ~body =
+    Error_types.Internal_error
+      (Printf.sprintf "X media endpoint answered HTTP %d without a JSON problem body: %s"
+         status_code (body_excerpt body))
+
+  (** The typed error of a media endpoint answer that is not 2xx.
+
+      A 401 or 403 is credential evidence only when X says so in its JSON
+      problem body: those go through {!parse_api_error} ([Token_invalid],
+      [Insufficient_permissions]). A 401/403 without a JSON object body (an
+      HTML page from a proxy or edge block) is [Internal_error]: the SDK
+      cannot read it, and it is no statement about the token. A JSON 403
+      about the app's access tier or usage cap is [Rate_limited] until
+      [x-rate-limit-reset] (a day when absent): a limit on the app, not on
+      the account's credentials. Other statuses as {!parse_api_error}. *)
+  let media_http_error ~status_code ~body ~headers =
+    match status_code with
+    | 401 | 403 -> (
+        match Yojson.Basic.from_string body with
+        | `Assoc _ as json when status_code = 403 && is_app_limit_problem json ->
+            let retry_after_seconds =
+              match List.assoc_opt "x-rate-limit-reset" headers with
+              | Some reset ->
+                  (match int_of_string_opt reset with
+                   | Some reset_unix -> max 1 (reset_unix - int_of_float (Unix.time ()))
+                   | None -> 86_400)
+              | None -> 86_400
+            in
+            Error_types.make_rate_limited ~retry_after_seconds ()
+        | `Assoc _ -> parse_api_error ~status_code ~body ~headers
+        | `Null | `Bool _ | `Int _ | `Float _ | `String _ | `List _ ->
+            unreadable_media_auth_error ~status_code ~body
+        | exception Yojson.Json_error _ -> unreadable_media_auth_error ~status_code ~body)
+    | _ -> parse_api_error ~status_code ~body ~headers
+
   (* X finished processing the file and refused it (unsupported codec,
      corrupt data). The same bytes fail the same way on every retry, so this
      is a verdict on the media, not a transient failure. *)
@@ -1332,13 +1412,8 @@ module Make_coordinated (Config : COORDINATED_CONFIG) = struct
       larger the chunk, the fewer requests a video costs. *)
   let media_upload_chunk_size_bytes = 4 * 1024 * 1024
 
-  (** Alt text as it is sent: trimmed, and [None] when nothing but
-      whitespace is left, so a blank alt text never costs a
-      POST /2/media/metadata request. *)
-  let normalize_alt_text alt_text =
-    match Option.map String.trim alt_text with
-    | Some "" | None -> None
-    | Some _ as trimmed -> trimmed
+  (** {!Twitter_v2.normalize_alt_text}, also reachable from an instance. *)
+  let normalize_alt_text = normalize_alt_text
 
   let get_media_processing_status ~auth_ctx ~media_id on_success on_error =
     let query = Uri.encoded_of_query [
@@ -1356,7 +1431,7 @@ module Make_coordinated (Config : COORDINATED_CONFIG) = struct
               on_error (Error_types.Internal_error
                 (Printf.sprintf "Failed to parse media STATUS response: %s" (Printexc.to_string e)))
         else
-          on_error (parse_api_error ~status_code:response.status ~body:response.body
+          on_error (media_http_error ~status_code:response.status ~body:response.body
             ~headers:response.headers))
       (fun err -> on_error (media_transport_error err))
 
@@ -1479,7 +1554,7 @@ module Make_coordinated (Config : COORDINATED_CONFIG) = struct
                 on_success on_error
           | Error err -> on_error err
         else
-          on_error (parse_api_error ~status_code:response.status ~body:response.body
+          on_error (media_http_error ~status_code:response.status ~body:response.body
             ~headers:response.headers))
       (fun err -> on_error (media_transport_error err))
   
@@ -1503,7 +1578,7 @@ module Make_coordinated (Config : COORDINATED_CONFIG) = struct
       else "tweet_image" in
     let total_bytes = String.length media_data in
     let http_error (response : Social_core.response) =
-      parse_api_error ~status_code:response.status ~body:response.body ~headers:response.headers
+      media_http_error ~status_code:response.status ~body:response.body ~headers:response.headers
     in
     (* Phase 1: INIT - POST /2/media/upload/initialize with JSON body *)
     let init_url = Printf.sprintf "%s/media/upload/initialize" twitter_upload_base in
@@ -1678,31 +1753,65 @@ module Make_coordinated (Config : COORDINATED_CONFIG) = struct
           (fun err -> on_result (Error_types.Failure err)))
       (fun err -> on_result (Error_types.Failure err))
 
-  let string_mentions ~needle haystack =
-    match Str.search_forward (Str.regexp_string needle) haystack 0 with
-    | _ -> true
-    | exception Not_found -> false
+  (* Whether a POST /2/tweets problem body names the [media.media_ids]
+     parameter: X answers an expired or foreign media id with HTTP 400,
+     problem type [.../problems/invalid-request] and
+     [{"errors":[{"parameters":{"media.media_ids":[...]},...}]}]. *)
+  let names_media_ids_parameter body =
+    match Yojson.Basic.from_string body with
+    | exception Yojson.Json_error _ -> false
+    | json ->
+        let errors =
+          match json_field "errors" json with
+          | Some (`List errors) -> errors
+          | Some _ | None -> []
+        in
+        List.exists
+          (fun error ->
+            match json_field "parameters" error with
+            | Some (`Assoc parameters) -> List.mem_assoc "media.media_ids" parameters
+            | Some _ | None -> false)
+          errors
 
   (** The typed error of a POST /2/tweets answer that is not 2xx: that of
-      {!parse_api_error}, except that a 400 which names the media of a
-      request that attached [media_ids] is [Resource_not_found]. Those ids
-      expired (X keeps uploads about 24 hours) or are not usable by this
-      account, which a fresh upload fixes and a retry of the same request
-      does not. *)
+      {!parse_api_error}, except that a 400 whose problem body names the
+      [media.media_ids] parameter of a request that attached [media_ids]
+      is [Resource_not_found]. Those ids expired (X keeps uploads about 24
+      hours) or are not usable by this account, which a fresh upload fixes
+      and a retry of the same request does not. *)
   let tweet_create_error ~media_ids ~status_code ~body ~headers =
     match parse_api_error ~status_code ~body ~headers, media_ids with
     | Error_types.Api_error { status_code = 400; _ }, _ :: _
-      when string_mentions ~needle:"media" (String.lowercase_ascii body) ->
+      when names_media_ids_parameter body ->
         Error_types.Resource_not_found
           (Printf.sprintf "media_ids %s" (String.concat "," media_ids))
     | error, _ -> error
 
-  (* The one POST /2/tweets of the posting functions. A transport failure is
-     [Network_error (Outcome_unknown _)]: creating a tweet is not idempotent,
-     and the HTTP client's failure (a timeout, a reset connection) does not
-     say whether X received the request before it failed, so X may have
-     created the tweet. Retrying would create it a second time. *)
+  (* The one POST /2/tweets of the posting functions.
+
+     A transport failure is [Network_error (Outcome_unknown _)] unless the
+     HTTP client says the request never left
+     ({!Social_transport_failure.Not_sent}: refused connect, failed name
+     lookup), which is a retryable [Connection_failed]. Creating a tweet is
+     not idempotent, and a timeout or a reset does not say whether X
+     received the request first, so X may have created the tweet and a
+     retry would create it a second time.
+
+     [on_result] fires exactly once. HTTP clients run the success
+     continuation inside their own error handling (Cohttp_client hands an
+     exception raised there to the error continuation), so an exception
+     raised downstream of [on_result], after the tweet was created, would
+     otherwise come back as a transport failure of this request and fire
+     [on_result] again with a wrong [Outcome_unknown]. The first answer is
+     the outcome; anything the client reports after it is dropped. *)
   let create_tweet ~auth_ctx ~fields ~media_ids ?reply_to_id on_result =
+    let delivered = ref false in
+    let deliver result =
+      if not !delivered then begin
+        delivered := true;
+        on_result result
+      end
+    in
     let url = Printf.sprintf "%s/tweets" twitter_api_base in
     let fields =
       match reply_to_id with
@@ -1733,15 +1842,22 @@ module Make_coordinated (Config : COORDINATED_CONFIG) = struct
           with
           | tweet_id ->
               record_post ();
-              on_result (Ok tweet_id)
+              deliver (Ok tweet_id)
           | exception e ->
-              on_result (Error (Error_types.Internal_error
+              deliver (Error (Error_types.Internal_error
                 (Printf.sprintf "Failed to parse response: %s" (Printexc.to_string e))))
         else
-          on_result (Error (tweet_create_error ~media_ids ~status_code:response.status
+          deliver (Error (tweet_create_error ~media_ids ~status_code:response.status
             ~body:response.body ~headers:response.headers)))
       (fun err ->
-        on_result (Error (Error_types.Network_error (Error_types.Outcome_unknown err))))
+        let error =
+          match Social_transport_failure.classify err with
+          | Social_transport_failure.Not_sent message ->
+              Error_types.Connection_failed message
+          | Social_transport_failure.Maybe_sent message ->
+              Error_types.Outcome_unknown message
+        in
+        deliver (Error (Error_types.Network_error error)))
 
   (* A thread that stopped at item [index]: nothing posted is a plain
      failure; otherwise the ids that went out, [failed_at_index], and the

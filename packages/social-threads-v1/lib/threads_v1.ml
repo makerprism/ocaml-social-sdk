@@ -3292,7 +3292,18 @@ module Make_internal (Config : COORDINATED_CONFIG) (Options : OPTIONS) = struct
 
   (** Posts a reply chain. [media_info_per_post] declares each post's
       media like [post_single]'s [media_info] (see
-      {!Social_media_info.align_per_post}). *)
+      {!Social_media_info.align_per_post}).
+
+      [reply_to_id]: the first post replies to this post and the rest chain
+      under it, so a thread that stopped can be resumed in place: pass the
+      last post that went out and only the remaining texts. [quoted_post_id]
+      and [location_id] still go on the first post sent; a resumed thread
+      leaves them out. Idempotency keys are [key-<index>] counted from the
+      first text given, so a resumed thread needs a key of its own.
+
+      When a post after the first fails, the outcome is [Partial_success]
+      with [failed_at_index = Some i], the posts that went out, and a
+      [Thread_stopped { index = i; error }] warning. *)
   let post_thread
       ~account_id
       ~texts
@@ -3304,6 +3315,7 @@ module Make_internal (Config : COORDINATED_CONFIG) (Options : OPTIONS) = struct
       ?topic_tag
       ?quoted_post_id
       ?location_id
+      ?reply_to_id
       on_result =
     if texts = [] then
       on_result (Error_types.Failure (Error_types.Validation_error [ Error_types.Thread_empty ]))
@@ -3390,15 +3402,7 @@ module Make_internal (Config : COORDINATED_CONFIG) (Options : OPTIONS) = struct
                         failed_at_index = Some index;
                         total_requested;
                       };
-                    warnings =
-                      [
-                        Error_types.Generic_warning
-                          {
-                            code = "threads_chain_failed";
-                            message = Error_types.error_to_string err;
-                            recoverable = false;
-                          };
-                      ];
+                    warnings = [ Error_types.Thread_stopped { index; error = err } ];
                   }
             in
             let on_user_id = function
@@ -3448,7 +3452,7 @@ module Make_internal (Config : COORDINATED_CONFIG) (Options : OPTIONS) = struct
                                     | Ok post_id ->
                                         post_chain (index + 1) (Some post_id) (post_id :: posted_ids) rest))
                   in
-                  post_chain 0 None [] texts
+                  post_chain 0 reply_to_id [] texts
             in
             get_user_id ~access_token:creds.access_token on_user_id)
           (fun err -> on_result (Error_types.Failure err))
