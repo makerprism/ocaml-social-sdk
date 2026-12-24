@@ -400,6 +400,18 @@ optional original/full-size URL, alt text and dimensions. Bluesky dimensions
 are aspect-ratio components. See each package README for provider limitations.
 Literal record constructors need `media = []`; existing field readers are unchanged.
 
+### LinkedIn Page community management
+
+`social-linkedin-v2` reads and answers the comments on a Page's own posts
+with a token (`get_comments_page`, `create_comment` as the Page with an
+optional `parent_comment_urn`; LinkedIn nests one level), reads reaction and
+comment counts (`get_social_metadata`), resolves commenters
+(`get_member_profile`, `get_image_download` for the profile picture) and
+reads lifetime organic statistics per post (`get_share_statistics`, posts
+LinkedIn leaves out count zero). LinkedIn lets callers cache another
+member's profile data for at most 24 hours and store member comments for at
+most 48 hours; the SDK stores nothing.
+
 ### Direct messages (Instagram and Messenger)
 
 `Social_meta_messaging` (social-core) types the Conversations API and Send

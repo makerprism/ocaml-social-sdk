@@ -4,6 +4,7 @@
  (libraries
   social-linkedin-v2
   social-core
+  yojson
   ptime
   ptime.clock.os
   str))

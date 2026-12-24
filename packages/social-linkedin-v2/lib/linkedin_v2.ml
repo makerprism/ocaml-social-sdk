@@ -683,6 +683,439 @@ let parse_organizations_lookup body : (organization list, string) Stdlib.result 
 let is_organization_id id =
   id <> "" && String.for_all (fun c -> c >= '0' && c <= '9') id
 
+(** {1 Page community management}
+
+    Reads and writes for the comments, reactions summary, commenter
+    profiles and per-post statistics of an organization's own posts
+    (Community Management API, checked 2026-12-25):
+    {{:https://learn.microsoft.com/en-us/linkedin/marketing/community-management/shares/comments-api}Comments API},
+    {{:https://learn.microsoft.com/en-us/linkedin/marketing/community-management/shares/social-metadata-api}Social Metadata API},
+    {{:https://learn.microsoft.com/en-us/linkedin/shared/integrations/people/profile-api}Profile API},
+    {{:https://learn.microsoft.com/en-us/linkedin/marketing/community-management/shares/images-api}Images API} and
+    {{:https://learn.microsoft.com/en-us/linkedin/marketing/community-management/organizations/share-statistics}Share Statistics}.
+
+    LinkedIn's data storage rules apply to what these return: another
+    member's profile data may be cached for at most 24 hours and a
+    member's comment content stored for at most 48 hours
+    ({{:https://learn.microsoft.com/en-us/linkedin/marketing/data-storage-requirements}Data Storage Requirements}).
+    The SDK stores nothing; callers that persist the values must expire
+    them. *)
+
+(** A URN as one URL path segment or query value, every character but the
+    unreserved ones escaped: comment URNs carry parentheses and a comma,
+    which Rest.li would otherwise read as structure. *)
+let encode_urn_component urn =
+  let buffer = Buffer.create (String.length urn * 2) in
+  String.iter
+    (fun c ->
+      match c with
+      | 'A' .. 'Z' | 'a' .. 'z' | '0' .. '9' | '-' | '_' | '.' | '~' -> Buffer.add_char buffer c
+      | _ -> Buffer.add_string buffer (Printf.sprintf "%%%02X" (Char.code c)))
+    urn;
+  Buffer.contents buffer
+
+(** One comment, top-level or nested. Field names carry a [comment_]
+    prefix so they never shadow the labels of {!comment_info}. *)
+type social_comment = {
+  comment_id : string;  (** [id] *)
+  comment_urn : string;
+      (** [urn:li:comment:(<object>,<id>)], built from [object] and [id] as
+          LinkedIn recommends; [commentUrn] only when [object] is missing. *)
+  comment_actor : string;
+      (** Who is shown as the author: [urn:li:person:...] for a member,
+          [urn:li:organization:...] or [urn:li:organizationBrand:...] for a
+          Page. *)
+  comment_agent : string option;  (** The member who commented for a Page. *)
+  comment_object : string option;  (** The thread, usually [urn:li:activity:...]. *)
+  comment_parent : string option;  (** [parentComment] of a nested comment. *)
+  comment_text : string;  (** [message.text]; [""] for an image-only comment. *)
+  comment_created_at_ms : int option;  (** [created.time] *)
+  comment_image_urns : string list;  (** [content[].entity.image] *)
+  comment_like_count : int option;  (** [likesSummary.totalLikes] *)
+  comment_reply_count : int option;
+      (** [commentsSummary.aggregatedTotalComments], when LinkedIn sends it. *)
+}
+
+let json_string_field fields name =
+  match List.assoc_opt name fields with
+  | Some (`String value) when String.trim value <> "" -> Some value
+  | Some (`String _ | `Null | `Bool _ | `Int _ | `Float _ | `List _ | `Assoc _) | None -> None
+
+let json_int_field fields name =
+  match List.assoc_opt name fields with
+  | Some (`Int value) -> Some value
+  | Some (`Float value) -> Some (int_of_float value)
+  | Some (`String value) -> int_of_string_opt (String.trim value)
+  | Some (`Null | `Bool _ | `List _ | `Assoc _) | None -> None
+
+let json_object_field fields name =
+  match List.assoc_opt name fields with
+  | Some (`Assoc nested) -> Some nested
+  | Some (`Null | `Bool _ | `Int _ | `Float _ | `String _ | `List _) | None -> None
+
+let comment_urn_of ~object_urn ~id = Printf.sprintf "urn:li:comment:(%s,%s)" object_urn id
+
+let comment_images fields =
+  match List.assoc_opt "content" fields with
+  | Some (`List items) ->
+      List.filter_map
+        (function
+          | `Assoc item ->
+              Option.bind (json_object_field item "entity") (fun entity ->
+                  json_string_field entity "image")
+          | `Null | `Bool _ | `Int _ | `Float _ | `String _ | `List _ -> None)
+        items
+  | Some (`Null | `Bool _ | `Int _ | `Float _ | `String _ | `Assoc _) | None -> []
+
+(** One element of a comments response. [Error] when it has no [id] or no
+    [actor]: such a comment cannot be stored, answered or attributed. *)
+let parse_social_comment (json : Yojson.Basic.t) : (social_comment, string) Stdlib.result =
+  match json with
+  | `Assoc fields -> (
+      let object_urn = json_string_field fields "object" in
+      match json_string_field fields "id", json_string_field fields "actor" with
+      | None, _ -> Stdlib.Error "comment has no id"
+      | Some _, None -> Stdlib.Error "comment has no actor"
+      | Some id, Some actor -> (
+          let urn =
+            match object_urn with
+            | Some object_urn -> Some (comment_urn_of ~object_urn ~id)
+            | None -> json_string_field fields "commentUrn"
+          in
+          match urn with
+          | None -> Stdlib.Error "comment has neither object nor commentUrn"
+          | Some comment_urn ->
+              let text =
+                Option.bind (json_object_field fields "message") (fun message ->
+                    json_string_field message "text")
+              in
+              Stdlib.Ok
+                {
+                  comment_id = id;
+                  comment_urn;
+                  comment_actor = actor;
+                  comment_agent = json_string_field fields "agent";
+                  comment_object = object_urn;
+                  comment_parent = json_string_field fields "parentComment";
+                  comment_text = Option.value text ~default:"";
+                  comment_created_at_ms =
+                    Option.bind (json_object_field fields "created") (fun created ->
+                        json_int_field created "time");
+                  comment_image_urns = comment_images fields;
+                  comment_like_count =
+                    Option.bind (json_object_field fields "likesSummary") (fun likes ->
+                        json_int_field likes "totalLikes");
+                  comment_reply_count =
+                    Option.bind (json_object_field fields "commentsSummary") (fun summary ->
+                        json_int_field summary "aggregatedTotalComments");
+                }))
+  | `Null | `Bool _ | `Int _ | `Float _ | `String _ | `List _ ->
+      Stdlib.Error "comment is not an object"
+
+(** A comments page ([elements] plus [paging]). One unreadable element
+    fails the page instead of being dropped, so a caller never treats a
+    partial page as the whole conversation. *)
+let parse_social_comments_page body : (social_comment collection_response, string) Stdlib.result =
+  match Yojson.Basic.from_string body with
+  | exception Yojson.Json_error message -> Stdlib.Error ("comments response is not JSON: " ^ message)
+  | `Assoc fields -> (
+      let elements =
+        match List.assoc_opt "elements" fields with
+        | Some (`List items) -> Stdlib.Ok items
+        | None | Some `Null -> Stdlib.Ok []
+        | Some (`Bool _ | `Int _ | `Float _ | `String _ | `Assoc _) ->
+            Stdlib.Error "comments response elements is not a list"
+      in
+      match elements with
+      | Stdlib.Error _ as error -> error
+      | Stdlib.Ok items ->
+          let rec parse acc = function
+            | [] -> Stdlib.Ok (List.rev acc)
+            | item :: rest -> (
+                match parse_social_comment item with
+                | Stdlib.Ok comment -> parse (comment :: acc) rest
+                | Stdlib.Error message -> Stdlib.Error message)
+          in
+          Result.map
+            (fun comments ->
+              let paging =
+                Option.map
+                  (fun paging ->
+                    {
+                      start = Option.value (json_int_field paging "start") ~default:0;
+                      count = Option.value (json_int_field paging "count") ~default:(List.length comments);
+                      total = json_int_field paging "total";
+                    })
+                  (json_object_field fields "paging")
+              in
+              { elements = comments; paging; metadata = None })
+            (parse [] items))
+  | `Null | `Bool _ | `Int _ | `Float _ | `String _ | `List _ ->
+      Stdlib.Error "comments response is not an object"
+
+(** Comments LinkedIn returns per page at most. *)
+let comments_max_page_size = 100
+
+(** The comment URL on linkedin.com, for a "view on LinkedIn" link: the
+    thread's feed update with the comment, or a nested comment under its
+    parent, highlighted. [None] without the thread ([comment_object]). *)
+let comment_permalink (comment : social_comment) =
+  Option.map
+    (fun thread ->
+      let encode = encode_urn_component in
+      match comment.comment_parent with
+      | None ->
+          Printf.sprintf "https://www.linkedin.com/feed/update/%s/?commentUrn=%s" thread
+            (encode comment.comment_urn)
+      | Some parent ->
+          Printf.sprintf "https://www.linkedin.com/feed/update/%s/?commentUrn=%s&replyUrn=%s" thread
+            (encode parent) (encode comment.comment_urn))
+    comment.comment_object
+
+(** The post URL on linkedin.com for a share, ugcPost or activity URN. *)
+let post_permalink post_urn = Printf.sprintf "https://www.linkedin.com/feed/update/%s/" post_urn
+
+(** A member's basic profile as [GET /rest/people/(id:...)] returns it.
+    Every field is optional: LinkedIn answers [{"id":"private"}] for a
+    member who limited their off-LinkedIn visibility. *)
+type member_profile = {
+  person_id : string;
+  first_name : string option;  (** [localizedFirstName] *)
+  last_name : string option;  (** [localizedLastName] *)
+  headline : string option;  (** [localizedHeadline] *)
+  vanity_name : string option;  (** [vanityName], the name in the profile URL *)
+  picture_urn : string option;  (** [profilePicture.displayImage] *)
+}
+
+let parse_member_profile ~person_id body : (member_profile, string) Stdlib.result =
+  match Yojson.Basic.from_string body with
+  | exception Yojson.Json_error message -> Stdlib.Error ("profile response is not JSON: " ^ message)
+  | `Assoc fields ->
+      let private_profile = json_string_field fields "id" = Some "private" in
+      let field name = if private_profile then None else json_string_field fields name in
+      Stdlib.Ok
+        {
+          person_id;
+          first_name = field "localizedFirstName";
+          last_name = field "localizedLastName";
+          headline = field "localizedHeadline";
+          vanity_name = field "vanityName";
+          picture_urn =
+            (if private_profile then None
+             else
+               Option.bind (json_object_field fields "profilePicture") (fun picture ->
+                   json_string_field picture "displayImage"));
+        }
+  | `Null | `Bool _ | `Int _ | `Float _ | `String _ | `List _ ->
+      Stdlib.Error "profile response is not an object"
+
+(** ["First Last"], or [None] when LinkedIn returned neither name. *)
+let member_display_name (profile : member_profile) =
+  match
+    List.filter_map
+      (Option.map String.trim)
+      [ profile.first_name; profile.last_name ]
+    |> List.filter (fun part -> part <> "")
+  with
+  | [] -> None
+  | parts -> Some (String.concat " " parts)
+
+(** [https://www.linkedin.com/in/<vanityName>] *)
+let member_profile_url (profile : member_profile) =
+  Option.map
+    (fun vanity -> "https://www.linkedin.com/in/" ^ Uri.pct_encode ~component:`Path vanity)
+    profile.vanity_name
+
+(** [https://www.linkedin.com/company/<vanityName>] *)
+let organization_page_url (organization : organization) =
+  Option.map
+    (fun vanity -> "https://www.linkedin.com/company/" ^ Uri.pct_encode ~component:`Path vanity)
+    organization.vanity_name
+
+(** The person id of [urn:li:person:<id>]. *)
+let person_id_of_urn urn =
+  let prefix = "urn:li:person:" in
+  if String.starts_with ~prefix urn && String.length urn > String.length prefix then
+    Some (String.sub urn (String.length prefix) (String.length urn - String.length prefix))
+  else None
+
+(** The organization id of [urn:li:organization:<id>] (Pages only, not
+    brands). *)
+let organization_id_of_page_urn urn =
+  let prefix = "urn:li:organization:" in
+  if String.starts_with ~prefix urn && String.length urn > String.length prefix then
+    let id = String.sub urn (String.length prefix) (String.length urn - String.length prefix) in
+    if is_organization_id id then Some id else None
+  else None
+
+(** A profile picture's [displayImage] is a [urn:li:digitalmediaAsset:<id>];
+    the Images API reads it as [urn:li:image:<id>] (Comments API, "Comments
+    with Images"). *)
+let image_urn_of_display_image urn =
+  let asset_prefix = "urn:li:digitalmediaAsset:" in
+  if String.starts_with ~prefix:"urn:li:image:" urn then Some urn
+  else if String.starts_with ~prefix:asset_prefix urn && String.length urn > String.length asset_prefix
+  then
+    Some
+      ("urn:li:image:"
+      ^ String.sub urn (String.length asset_prefix) (String.length urn - String.length asset_prefix))
+  else None
+
+(** [GET /rest/images/{urn}]: a signed, expiring download URL. *)
+type image_download = {
+  download_url : string;  (** [downloadUrl] *)
+  download_url_expires_at_ms : int option;  (** [downloadUrlExpiresAt] *)
+}
+
+let parse_image_download body : (image_download, string) Stdlib.result =
+  match Yojson.Basic.from_string body with
+  | exception Yojson.Json_error message -> Stdlib.Error ("image response is not JSON: " ^ message)
+  | `Assoc fields -> (
+      match json_string_field fields "downloadUrl" with
+      | Some download_url when String.starts_with ~prefix:"https://" download_url ->
+          Stdlib.Ok
+            { download_url; download_url_expires_at_ms = json_int_field fields "downloadUrlExpiresAt" }
+      | Some _ -> Stdlib.Error "image downloadUrl is not an https URL"
+      | None -> Stdlib.Error "image response has no downloadUrl")
+  | `Null | `Bool _ | `Int _ | `Float _ | `String _ | `List _ ->
+      Stdlib.Error "image response is not an object"
+
+(** [GET /rest/socialMetadata/{urn}]: reactions by type and comment counts. *)
+type social_metadata = {
+  metadata_entity : string option;  (** [entity] *)
+  reactions : (string * int) list;
+      (** [reactionSummaries], reaction type ([LIKE], [PRAISE], [EMPATHY],
+          [INTEREST], [APPRECIATION], [ENTERTAINMENT], ...) to count, in
+          response order. *)
+  total_comments : int option;  (** [commentSummary.count], replies included *)
+  top_level_comments : int option;  (** [commentSummary.topLevelCount] *)
+  comments_state : string option;  (** [OPEN], [CLOSED], [PROCESSING], [DELETED] *)
+}
+
+let parse_social_metadata body : (social_metadata, string) Stdlib.result =
+  match Yojson.Basic.from_string body with
+  | exception Yojson.Json_error message ->
+      Stdlib.Error ("social metadata response is not JSON: " ^ message)
+  | `Assoc fields ->
+      let reactions =
+        match json_object_field fields "reactionSummaries" with
+        | None -> []
+        | Some summaries ->
+            List.filter_map
+              (fun (key, value) ->
+                match value with
+                | `Assoc summary ->
+                    let reaction_type =
+                      Option.value (json_string_field summary "reactionType") ~default:key
+                    in
+                    Option.map (fun count -> (reaction_type, count)) (json_int_field summary "count")
+                | `Null | `Bool _ | `Int _ | `Float _ | `String _ | `List _ -> None)
+              summaries
+      in
+      let comment_summary = json_object_field fields "commentSummary" in
+      Stdlib.Ok
+        {
+          metadata_entity = json_string_field fields "entity";
+          reactions;
+          total_comments = Option.bind comment_summary (fun summary -> json_int_field summary "count");
+          top_level_comments =
+            Option.bind comment_summary (fun summary -> json_int_field summary "topLevelCount");
+          comments_state = json_string_field fields "commentsState";
+        }
+  | `Null | `Bool _ | `Int _ | `Float _ | `String _ | `List _ ->
+      Stdlib.Error "social metadata response is not an object"
+
+(** The sum of every reaction type. *)
+let total_reactions (metadata : social_metadata) =
+  List.fold_left (fun total (_, count) -> total + count) 0 metadata.reactions
+
+(** Lifetime organic statistics of one post
+    ([organizationalEntityShareStatistics] with [shares] / [ugcPosts]). *)
+type share_statistics = {
+  statistics_post : string;  (** The share or ugcPost URN they belong to. *)
+  impressions : int;  (** [impressionCount] *)
+  unique_impressions : int option;
+      (** [uniqueImpressionsCount]; LinkedIn omits it for some posts. *)
+  clicks : int;  (** [clickCount] *)
+  likes : int;
+      (** [likeCount]: organic reactions. LinkedIn notes it can turn
+          negative when a sponsored like is withdrawn. *)
+  comments : int;  (** [commentCount] *)
+  shares : int;  (** [shareCount] *)
+  engagement : float;  (** [engagement]: (clicks + likes + comments + shares) / impressions *)
+}
+
+(** LinkedIn leaves out posts that have no impressions and no actions;
+    those count zero for everything (Share Statistics, "Retrieve
+    Statistics for Specific Shares"). *)
+let zero_share_statistics post_urn =
+  {
+    statistics_post = post_urn;
+    impressions = 0;
+    unique_impressions = Some 0;
+    clicks = 0;
+    likes = 0;
+    comments = 0;
+    shares = 0;
+    engagement = 0.0;
+  }
+
+(** One per requested URN, in request order; a URN LinkedIn left out gets
+    {!zero_share_statistics}. *)
+let parse_share_statistics ~post_urns body : (share_statistics list, string) Stdlib.result =
+  match Yojson.Basic.from_string body with
+  | exception Yojson.Json_error message ->
+      Stdlib.Error ("share statistics response is not JSON: " ^ message)
+  | `Assoc fields -> (
+      let element_of = function
+        | `Assoc element -> (
+            let post =
+              match json_string_field element "share" with
+              | Some share -> Some share
+              | None -> json_string_field element "ugcPost"
+            in
+            match post, json_object_field element "totalShareStatistics" with
+            | Some post, Some stats ->
+                let count name = Option.value (json_int_field stats name) ~default:0 in
+                Some
+                  {
+                    statistics_post = post;
+                    impressions = count "impressionCount";
+                    unique_impressions = json_int_field stats "uniqueImpressionsCount";
+                    clicks = count "clickCount";
+                    likes = count "likeCount";
+                    comments = count "commentCount";
+                    shares = count "shareCount";
+                    engagement =
+                      (match List.assoc_opt "engagement" stats with
+                      | Some (`Float value) -> value
+                      | Some (`Int value) -> float_of_int value
+                      | Some (`Null | `Bool _ | `String _ | `List _ | `Assoc _) | None -> 0.0);
+                  }
+            | (Some _ | None), (Some _ | None) -> None)
+        | `Null | `Bool _ | `Int _ | `Float _ | `String _ | `List _ -> None
+      in
+      match List.assoc_opt "elements" fields with
+      | Some (`List items) ->
+          let returned = List.filter_map element_of items in
+          Stdlib.Ok
+            (List.map
+               (fun urn ->
+                 match
+                   List.find_opt (fun (stats : share_statistics) -> stats.statistics_post = urn) returned
+                 with
+                 | Some stats -> stats
+                 | None -> zero_share_statistics urn)
+               post_urns)
+      | Some (`Null | `Bool _ | `Int _ | `Float _ | `String _ | `Assoc _) | None ->
+          Stdlib.Error "share statistics response has no elements list")
+  | `Null | `Bool _ | `Int _ | `Float _ | `String _ | `List _ ->
+      Stdlib.Error "share statistics response is not an object"
+
+(** Posts per statistics request. LinkedIn documents no limit; this keeps
+    the request URL short. *)
+let share_statistics_batch_size = 20
+
 (** {1 Media kinds}
 
     LinkedIn uploads images, videos and documents through three different
@@ -3270,6 +3703,221 @@ module Make_coordinated_with_options (Config : COORDINATED_CONFIG) (Options : OP
                   (Error (Error_types.Network_error (Error_types.Connection_failed err))))
           )
           (fun err -> on_result (Error err))
+
+  (** {1 Page community management}
+
+      Token-based, like {!get_organizations}: a caller that reads many
+      posts of one Page acquires the token once ({!ensure_valid_token}).
+      Reads need [r_organization_social] (LinkedIn's current docs name it
+      [r_organization_social_feed]); creating a comment as the Page needs
+      [w_organization_social] ([w_organization_social_feed]). Statistics
+      need [rw_organization_admin]. Every reader passes LinkedIn's status
+      through {!parse_api_error}, so a 401, 403 or 429 arrives typed. *)
+
+  let social_read_scopes = [ "r_organization_social"; "r_organization_social_feed" ]
+  let social_write_scopes = [ "w_organization_social"; "w_organization_social_feed" ]
+
+  let rest_read_headers ~access_token =
+    [
+      ("Authorization", Printf.sprintf "Bearer %s" access_token);
+      ("X-Restli-Protocol-Version", "2.0.0");
+      ("LinkedIn-Version", linkedin_version_header ());
+    ]
+
+  let network_failure err = Error_types.Network_error (Error_types.Connection_failed err)
+
+  (* GET [url], then [parse] a 2xx body; anything else through
+     [parse_api_error]. *)
+  let get_parsed ~access_token ~required_scopes ~what ~parse url on_result =
+    Config.Http.get ~headers:(rest_read_headers ~access_token) url
+      (fun response ->
+        if is_success_status response.status then
+          match parse response.body with
+          | Stdlib.Ok value -> on_result (Ok value)
+          | Stdlib.Error message ->
+              on_result
+                (Error (Error_types.Internal_error (Printf.sprintf "Failed to parse %s: %s" what message)))
+        else
+          on_result
+            (Error (parse_api_error ~required_scopes ~status_code:response.status ~body:response.body)))
+      (fun err -> on_result (Error (network_failure err)))
+
+  let invalid_urn ~field_name value =
+    Error
+      (Error_types.Validation_error
+         [ Error_types.Invalid_url (Printf.sprintf "%s is not a LinkedIn URN: %S" field_name value) ])
+
+  let check_urn ~field_name value =
+    if is_blank value || has_surrounding_whitespace value || not (String.starts_with ~prefix:"urn:li:" value)
+    then Some (invalid_urn ~field_name value)
+    else None
+
+  (** Reactions by type and comment counts of a post or comment
+      ([GET /rest/socialMetadata/{urn}]). [total_comments = Some 0] means
+      there is nothing to read with {!get_comments_page}. *)
+  let get_social_metadata ~access_token ~entity_urn on_result =
+    match check_urn ~field_name:"social metadata entity" entity_urn with
+    | Some error -> on_result error
+    | None ->
+        get_parsed ~access_token ~required_scopes:social_read_scopes ~what:"social metadata"
+          ~parse:parse_social_metadata
+          (Printf.sprintf "%s/socialMetadata/%s" linkedin_rest_base (encode_urn_component entity_urn))
+          on_result
+
+  (** One page of the comments on [target_urn]
+      ([GET /rest/socialActions/{urn}/comments]). A share, ugcPost or
+      activity URN lists its top-level comments; a comment URN lists the
+      comments nested under it. [count] is clamped to
+      {!comments_max_page_size}. *)
+  let get_comments_page ~access_token ~target_urn ?(start = 0) ?(count = comments_max_page_size)
+      on_result =
+    match check_urn ~field_name:"comments target" target_urn with
+    | Some error -> on_result error
+    | None ->
+        let start = normalize_start start in
+        let count = normalize_count ~max_count:comments_max_page_size count in
+        get_parsed ~access_token ~required_scopes:social_read_scopes ~what:"comments"
+          ~parse:parse_social_comments_page
+          (Printf.sprintf "%s/socialActions/%s/comments?start=%d&count=%d" linkedin_rest_base
+             (encode_urn_component target_urn) start count)
+          on_result
+
+  (** Comments as [actor_urn] (the Page's [urn:li:organization:...]) on
+      [object_urn], the post. With [parent_comment_urn] the comment is
+      nested under that comment and the request goes to it
+      ([POST /rest/socialActions/{parent}/comments]); LinkedIn nests one
+      level, so the parent must be a top-level comment. Answers the created
+      comment. A 2xx whose body cannot be read is an [Internal_error]: the
+      comment was probably posted, so a caller must not simply retry. *)
+  let create_comment ~access_token ~actor_urn ~object_urn ?parent_comment_urn ~text on_result =
+    let checks =
+      [ check_urn ~field_name:"comment actor" actor_urn; check_urn ~field_name:"comment object" object_urn ]
+      @ (match parent_comment_urn with
+        | Some parent -> [ check_urn ~field_name:"parent comment" parent ]
+        | None -> [])
+    in
+    match List.find_map Fun.id checks with
+    | Some error -> on_result error
+    | None when is_blank text ->
+        on_result (Error (Error_types.Validation_error [ Error_types.Text_empty ]))
+    | None ->
+        let target = Option.value parent_comment_urn ~default:object_urn in
+        let body =
+          `Assoc
+            ([ ("actor", `String actor_urn);
+               ("object", `String object_urn);
+               ("message", `Assoc [ ("text", `String text) ]) ]
+            @ match parent_comment_urn with
+              | Some parent -> [ ("parentComment", `String parent) ]
+              | None -> [])
+          |> Yojson.Basic.to_string
+        in
+        Config.Http.post ~headers:(rest_json_headers ~access_token) ~body
+          (Printf.sprintf "%s/socialActions/%s/comments" linkedin_rest_base (encode_urn_component target))
+          (fun response ->
+            if is_success_status response.status then
+              match Yojson.Basic.from_string response.body with
+              | exception Yojson.Json_error _ ->
+                  on_result
+                    (Error (Error_types.Internal_error "LinkedIn created the comment but its answer is not JSON"))
+              | json -> (
+                  match parse_social_comment json with
+                  | Stdlib.Ok comment -> on_result (Ok comment)
+                  | Stdlib.Error message ->
+                      on_result
+                        (Error
+                           (Error_types.Internal_error
+                              ("LinkedIn created the comment but its answer is unreadable: " ^ message))))
+            else
+              on_result
+                (Error
+                   (parse_api_error ~required_scopes:social_write_scopes ~status_code:response.status
+                      ~body:response.body)))
+          (fun err -> on_result (Error (network_failure err)))
+
+  (** Another member's basic profile ([GET /rest/people/(id:{person id})]).
+      The person id comes from a comment's [urn:li:person:<id>] actor and is
+      scoped to this app. A member who limited their off-LinkedIn
+      visibility answers with an empty {!member_profile}. Do not keep the
+      result longer than 24 hours. *)
+  let get_member_profile ~access_token ~person_id on_result =
+    if is_blank person_id
+       || not
+            (String.for_all
+               (function 'A' .. 'Z' | 'a' .. 'z' | '0' .. '9' | '-' | '_' -> true | _ -> false)
+               person_id)
+    then
+      on_result
+        (Error
+           (Error_types.Validation_error
+              [ Error_types.Invalid_url (Printf.sprintf "not a LinkedIn person id: %S" person_id) ]))
+    else
+      get_parsed ~access_token ~required_scopes:social_read_scopes ~what:"member profile"
+        ~parse:(parse_member_profile ~person_id)
+        (Printf.sprintf "%s/people/(id:%s)" linkedin_rest_base person_id)
+        on_result
+
+  (** A signed download URL for an image ([GET /rest/images/{urn}]), for
+      example a profile picture through {!image_urn_of_display_image}. *)
+  let get_image_download ~access_token ~image_urn on_result =
+    match check_urn ~field_name:"image" image_urn with
+    | Some error -> on_result error
+    | None ->
+        get_parsed ~access_token ~required_scopes:social_read_scopes ~what:"image"
+          ~parse:parse_image_download
+          (Printf.sprintf "%s/images/%s" linkedin_rest_base (encode_urn_component image_urn))
+          on_result
+
+  (** Lifetime organic statistics of the organization's own posts
+      ([GET /rest/organizationalEntityShareStatistics] with [shares] and
+      [ugcPosts]), one per URN in request order. Only share and ugcPost
+      URNs are accepted. LinkedIn returns the last 12 months only; an
+      older post counts zero. Sends {!share_statistics_batch_size} posts
+      per request. *)
+  let get_share_statistics ~access_token ~organization_urn ~post_urns on_result =
+    let kind urn =
+      if String.starts_with ~prefix:"urn:li:share:" urn then Some `Share
+      else if String.starts_with ~prefix:"urn:li:ugcPost:" urn then Some `Ugc_post
+      else None
+    in
+    match
+      check_urn ~field_name:"organization" organization_urn,
+      List.find_opt (fun urn -> kind urn = None) post_urns
+    with
+    | Some error, _ -> on_result error
+    | None, Some bad -> on_result (invalid_urn ~field_name:"share or ugcPost" bad)
+    | None, None ->
+        let list_param name urns =
+          match urns with
+          | [] -> []
+          | _ -> [ Printf.sprintf "%s=List(%s)" name (String.concat "," (List.map encode_urn_component urns)) ]
+        in
+        let url batch =
+          let shares = List.filter (fun urn -> kind urn = Some `Share) batch in
+          let ugc_posts = List.filter (fun urn -> kind urn = Some `Ugc_post) batch in
+          Printf.sprintf "%s/organizationalEntityShareStatistics?%s" linkedin_rest_base
+            (String.concat "&"
+               ([ "q=organizationalEntity";
+                  "organizationalEntity=" ^ encode_urn_component organization_urn ]
+               @ list_param "shares" shares @ list_param "ugcPosts" ugc_posts))
+        in
+        let rec batches acc = function
+          | [] -> List.rev acc
+          | urns ->
+              let batch = take_first_n share_statistics_batch_size urns in
+              let rest = List.filteri (fun index _ -> index >= share_statistics_batch_size) urns in
+              batches (batch :: acc) rest
+        in
+        let rec fetch acc = function
+          | [] -> on_result (Ok (List.concat (List.rev acc)))
+          | batch :: rest ->
+              get_parsed ~access_token ~required_scopes:[ "rw_organization_admin" ]
+                ~what:"share statistics" ~parse:(parse_share_statistics ~post_urns:batch) (url batch)
+                (function
+                  | Ok statistics -> fetch (statistics :: acc) rest
+                  | Error _ as error -> on_result error)
+        in
+        fetch [] (batches [] post_urns)
 
   (** {1 Post Deletion} *)
 

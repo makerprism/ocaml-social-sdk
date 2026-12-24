@@ -6836,3 +6836,259 @@ let test_linkedin_thread_media_info () =
 
 let () = test_linkedin_media_info ()
 let () = test_linkedin_thread_media_info ()
+
+(* ===== Page community management ===== *)
+
+let comments_body = {|{
+  "elements": [
+    {
+      "actor": "urn:li:person:A8xe03Qt10",
+      "commentUrn": "urn:li:comment:(urn:li:activity:999,111)",
+      "created": {"actor": "urn:li:person:A8xe03Qt10", "time": 1582160678569},
+      "id": "111",
+      "likesSummary": {"totalLikes": 2, "aggregatedTotalLikes": 2},
+      "commentsSummary": {"aggregatedTotalComments": 1, "totalFirstLevelComments": 1},
+      "message": {"attributes": [], "text": "Great post!"},
+      "content": [{"type": "IMAGE", "entity": {"image": "urn:li:image:C55"}}],
+      "object": "urn:li:activity:631"
+    },
+    {
+      "actor": "urn:li:organization:5637409",
+      "agent": "urn:li:person:CnpTkB7V70",
+      "id": "222",
+      "message": {"text": "Thanks!"},
+      "object": "urn:li:activity:631",
+      "parentComment": "urn:li:comment:(urn:li:activity:631,111)"
+    }
+  ],
+  "paging": {"start": 0, "count": 2, "total": 7}
+}|}
+
+let test_parse_social_comments_page () =
+  match parse_social_comments_page comments_body with
+  | Error message -> failwith message
+  | Ok page ->
+      (match page.elements with
+      | [ first; second ] ->
+          (* The URN comes from object + id, not from commentUrn (LinkedIn's
+             recommendation; commentUrn can name another thread). *)
+          assert (first.comment_urn = "urn:li:comment:(urn:li:activity:631,111)");
+          assert (first.comment_actor = "urn:li:person:A8xe03Qt10");
+          assert (first.comment_text = "Great post!");
+          assert (first.comment_created_at_ms = Some 1582160678569);
+          assert (first.comment_image_urns = [ "urn:li:image:C55" ]);
+          assert (first.comment_like_count = Some 2);
+          assert (first.comment_reply_count = Some 1);
+          assert (first.comment_parent = None);
+          assert (second.comment_agent = Some "urn:li:person:CnpTkB7V70");
+          assert (second.comment_parent = Some "urn:li:comment:(urn:li:activity:631,111)");
+          assert (second.comment_reply_count = None);
+          assert (comment_permalink first
+                  = Some "https://www.linkedin.com/feed/update/urn:li:activity:631/?commentUrn=urn%3Ali%3Acomment%3A%28urn%3Ali%3Aactivity%3A631%2C111%29");
+          assert (Option.is_some (comment_permalink second))
+      | _ -> failwith "expected two comments");
+      assert (match page.paging with Some { total = Some 7; _ } -> true | _ -> false);
+      (* One unreadable element fails the page. *)
+      (match parse_social_comments_page {|{"elements":[{"id":"1","message":{"text":"x"}}]}|} with
+      | Error message -> assert (string_contains message "actor")
+      | Ok _ -> failwith "expected a comment without actor to fail the page");
+      (match parse_social_comments_page {|{"paging":{"start":0,"count":0}}|} with
+      | Ok { elements = []; _ } -> ()
+      | _ -> failwith "expected an empty page");
+      print_endline "✓ Comments page parsing"
+
+let test_get_comments_page_request () =
+  Mock_config.reset ();
+  Mock_http.set_response { status = 200; body = comments_body; headers = [] };
+  LinkedIn.get_comments_page ~access_token:"tok" ~target_urn:"urn:li:comment:(urn:li:activity:631,111)"
+    ~count:500
+    (handle_result
+       (fun page ->
+         assert (List.length page.elements = 2);
+         match !Mock_http.requests with
+         | [ ("GET", url, headers, _) ] ->
+             assert (url = "https://api.linkedin.com/rest/socialActions/urn%3Ali%3Acomment%3A%28urn%3Ali%3Aactivity%3A631%2C111%29/comments?start=0&count=100");
+             assert (find_header headers "Authorization" = Some "Bearer tok");
+             assert (find_header headers "X-Restli-Protocol-Version" = Some "2.0.0");
+             assert (find_header headers "LinkedIn-Version" <> None)
+         | _ -> failwith "expected one GET")
+       (fun err -> failwith err));
+  Mock_config.reset ();
+  Mock_http.set_response { status = 403; body = {|{"message":"Not enough permissions"}|}; headers = [] };
+  LinkedIn.get_comments_page ~access_token:"tok" ~target_urn:"urn:li:share:1" (function
+    | Error (Error_types.Auth_error (Error_types.Insufficient_permissions { platform_message; required })) ->
+        assert (platform_message = Some "Not enough permissions");
+        assert (List.mem "r_organization_social" required)
+    | _ -> failwith "expected a typed permission error");
+  Mock_config.reset ();
+  LinkedIn.get_comments_page ~access_token:"tok" ~target_urn:" urn:li:share:1" (function
+    | Error (Error_types.Validation_error _) -> assert (!Mock_http.requests = [])
+    | _ -> failwith "expected a validation error before any request");
+  print_endline "✓ get_comments_page request, permission error and validation"
+
+let test_create_comment_as_page () =
+  Mock_config.reset ();
+  Mock_http.set_response
+    { status = 201;
+      body = {|{"actor":"urn:li:organization:5637409","agent":"urn:li:person:Cn","id":"333","message":{"text":"Hello"},"object":"urn:li:activity:631","parentComment":"urn:li:comment:(urn:li:activity:631,111)","created":{"time":1700000000000}}|};
+      headers = [ ("x-restli-id", "333") ] };
+  LinkedIn.create_comment ~access_token:"tok" ~actor_urn:"urn:li:organization:5637409"
+    ~object_urn:"urn:li:share:77" ~parent_comment_urn:"urn:li:comment:(urn:li:activity:631,111)"
+    ~text:"Hello"
+    (handle_result
+       (fun comment ->
+         assert (comment.comment_urn = "urn:li:comment:(urn:li:activity:631,333)");
+         match !Mock_http.requests with
+         | [ ("POST", url, headers, body) ] ->
+             assert (url = "https://api.linkedin.com/rest/socialActions/urn%3Ali%3Acomment%3A%28urn%3Ali%3Aactivity%3A631%2C111%29/comments");
+             assert (find_header headers "Content-Type" = Some "application/json");
+             let json = Yojson.Basic.from_string body in
+             let open Yojson.Basic.Util in
+             assert (json |> member "actor" |> to_string = "urn:li:organization:5637409");
+             assert (json |> member "object" |> to_string = "urn:li:share:77");
+             assert (json |> member "parentComment" |> to_string = "urn:li:comment:(urn:li:activity:631,111)");
+             assert (json |> member "message" |> member "text" |> to_string = "Hello")
+         | _ -> failwith "expected one POST")
+       (fun err -> failwith err));
+  (* Top-level: the request goes to the post and carries no parentComment. *)
+  Mock_config.reset ();
+  Mock_http.set_response
+    { status = 201; body = {|{"actor":"urn:li:organization:1","id":"9","message":{"text":"Hi"},"object":"urn:li:activity:5"}|}; headers = [] };
+  LinkedIn.create_comment ~access_token:"tok" ~actor_urn:"urn:li:organization:1" ~object_urn:"urn:li:ugcPost:5"
+    ~text:"Hi"
+    (handle_result
+       (fun _ ->
+         match !Mock_http.requests with
+         | [ ("POST", url, _, body) ] ->
+             assert (url = "https://api.linkedin.com/rest/socialActions/urn%3Ali%3AugcPost%3A5/comments");
+             assert (not (string_contains body "parentComment"))
+         | _ -> failwith "expected one POST")
+       (fun err -> failwith err));
+  (* A 2xx without a readable body: posted, but not readable. *)
+  Mock_config.reset ();
+  Mock_http.set_response { status = 201; body = ""; headers = [] };
+  LinkedIn.create_comment ~access_token:"tok" ~actor_urn:"urn:li:organization:1" ~object_urn:"urn:li:share:5"
+    ~text:"Hi" (function
+    | Error (Error_types.Internal_error message) -> assert (string_contains message "created the comment")
+    | _ -> failwith "expected Internal_error for an unreadable 2xx");
+  Mock_config.reset ();
+  LinkedIn.create_comment ~access_token:"tok" ~actor_urn:"urn:li:organization:1" ~object_urn:"urn:li:share:5"
+    ~text:"  " (function
+    | Error (Error_types.Validation_error [ Error_types.Text_empty ]) -> assert (!Mock_http.requests = [])
+    | _ -> failwith "expected Text_empty");
+  print_endline "✓ create_comment as a Page, nested and top-level"
+
+let test_member_profile_and_image () =
+  Mock_config.reset ();
+  Mock_http.set_response
+    { status = 200;
+      body = {|{"id":"abc123","localizedFirstName":"Ada","localizedLastName":"Lovelace","localizedHeadline":"Engineer at Analytical","vanityName":"ada-l","profilePicture":{"displayImage":"urn:li:digitalmediaAsset:C4D00"}}|};
+      headers = [] };
+  LinkedIn.get_member_profile ~access_token:"tok" ~person_id:"abc123"
+    (handle_result
+       (fun profile ->
+         assert (member_display_name profile = Some "Ada Lovelace");
+         assert (profile.headline = Some "Engineer at Analytical");
+         assert (member_profile_url profile = Some "https://www.linkedin.com/in/ada-l");
+         assert (Option.bind profile.picture_urn image_urn_of_display_image = Some "urn:li:image:C4D00");
+         match !Mock_http.requests with
+         | [ ("GET", url, _, _) ] -> assert (url = "https://api.linkedin.com/rest/people/(id:abc123)")
+         | _ -> failwith "expected one GET")
+       (fun err -> failwith err));
+  (match parse_member_profile ~person_id:"x" {|{"id":"private"}|} with
+  | Ok profile -> assert (member_display_name profile = None && profile.vanity_name = None)
+  | Error message -> failwith message);
+  Mock_config.reset ();
+  LinkedIn.get_member_profile ~access_token:"tok" ~person_id:"a)b" (function
+    | Error (Error_types.Validation_error _) -> assert (!Mock_http.requests = [])
+    | _ -> failwith "expected a rejected person id");
+  Mock_config.reset ();
+  Mock_http.set_response
+    { status = 200; body = {|{"downloadUrl":"https://media.licdn.com/x.jpg","downloadUrlExpiresAt":1700000000000,"status":"AVAILABLE"}|}; headers = [] };
+  LinkedIn.get_image_download ~access_token:"tok" ~image_urn:"urn:li:image:C4D00"
+    (handle_result
+       (fun image ->
+         assert (image.download_url = "https://media.licdn.com/x.jpg");
+         assert (image.download_url_expires_at_ms = Some 1700000000000);
+         match !Mock_http.requests with
+         | [ ("GET", url, _, _) ] -> assert (url = "https://api.linkedin.com/rest/images/urn%3Ali%3Aimage%3AC4D00")
+         | _ -> failwith "expected one GET")
+       (fun err -> failwith err));
+  assert (Result.is_error (parse_image_download {|{"downloadUrl":"http://insecure"}|}));
+  assert (image_urn_of_display_image "urn:li:other:1" = None);
+  assert (person_id_of_urn "urn:li:person:abc" = Some "abc");
+  assert (person_id_of_urn "urn:li:organization:1" = None);
+  assert (organization_id_of_page_urn "urn:li:organization:42" = Some "42");
+  print_endline "✓ Member profile, profile picture and URN helpers"
+
+let test_social_metadata () =
+  Mock_config.reset ();
+  Mock_http.set_response
+    { status = 200;
+      body = {|{"reactionSummaries":{"EMPATHY":{"reactionType":"EMPATHY","count":1},"LIKE":{"reactionType":"LIKE","count":4}},"commentsState":"OPEN","commentSummary":{"count":4,"topLevelCount":3},"entity":"urn:li:activity:65"}|};
+      headers = [] };
+  LinkedIn.get_social_metadata ~access_token:"tok" ~entity_urn:"urn:li:share:7"
+    (handle_result
+       (fun metadata ->
+         assert (metadata.reactions = [ ("EMPATHY", 1); ("LIKE", 4) ]);
+         assert (total_reactions metadata = 5);
+         assert (metadata.total_comments = Some 4);
+         assert (metadata.top_level_comments = Some 3);
+         assert (metadata.comments_state = Some "OPEN");
+         match !Mock_http.requests with
+         | [ ("GET", url, _, _) ] -> assert (url = "https://api.linkedin.com/rest/socialMetadata/urn%3Ali%3Ashare%3A7")
+         | _ -> failwith "expected one GET")
+       (fun err -> failwith err));
+  print_endline "✓ Social metadata"
+
+let test_share_statistics () =
+  Mock_config.reset ();
+  Mock_http.set_response
+    { status = 200;
+      body = {|{"elements":[{"organizationalEntity":"urn:li:organization:2414183","share":"urn:li:share:1","totalShareStatistics":{"clickCount":78,"commentCount":24,"engagement":0.0228,"impressionCount":5287,"uniqueImpressionsCount":4000,"likeCount":14,"shareCount":5}},{"organizationalEntity":"urn:li:organization:2414183","ugcPost":"urn:li:ugcPost:3","totalShareStatistics":{"clickCount":1,"impressionCount":5,"engagement":0.2}}],"paging":{"count":10,"start":0}}|};
+      headers = [] };
+  LinkedIn.get_share_statistics ~access_token:"tok" ~organization_urn:"urn:li:organization:2414183"
+    ~post_urns:[ "urn:li:share:1"; "urn:li:share:2"; "urn:li:ugcPost:3" ]
+    (handle_result
+       (fun stats ->
+         (match stats with
+         | [ first; second; third ] ->
+             assert (first.statistics_post = "urn:li:share:1");
+             assert (first.impressions = 5287 && first.unique_impressions = Some 4000);
+             assert (first.clicks = 78 && first.likes = 14 && first.comments = 24 && first.shares = 5);
+             (* Left out by LinkedIn: no impressions and no actions. *)
+             assert (second = zero_share_statistics "urn:li:share:2");
+             assert (third.statistics_post = "urn:li:ugcPost:3" && third.clicks = 1 && third.likes = 0);
+             assert (third.unique_impressions = None)
+         | _ -> failwith "expected one statistics per requested post");
+         match !Mock_http.requests with
+         | [ ("GET", url, headers, _) ] ->
+             assert (url = "https://api.linkedin.com/rest/organizationalEntityShareStatistics?q=organizationalEntity&organizationalEntity=urn%3Ali%3Aorganization%3A2414183&shares=List(urn%3Ali%3Ashare%3A1,urn%3Ali%3Ashare%3A2)&ugcPosts=List(urn%3Ali%3AugcPost%3A3)");
+             assert (find_header headers "LinkedIn-Version" <> None)
+         | _ -> failwith "expected one GET")
+       (fun err -> failwith err));
+  Mock_config.reset ();
+  LinkedIn.get_share_statistics ~access_token:"tok" ~organization_urn:"urn:li:organization:1"
+    ~post_urns:[ "urn:li:activity:1" ] (function
+    | Error (Error_types.Validation_error _) -> assert (!Mock_http.requests = [])
+    | _ -> failwith "expected activity URNs to be rejected");
+  (* More posts than one batch: two requests, results in request order. *)
+  Mock_config.reset ();
+  Mock_http.set_response { status = 200; body = {|{"elements":[]}|}; headers = [] };
+  let urns = List.init (share_statistics_batch_size + 3) (fun i -> Printf.sprintf "urn:li:share:%d" i) in
+  LinkedIn.get_share_statistics ~access_token:"tok" ~organization_urn:"urn:li:organization:1" ~post_urns:urns
+    (handle_result
+       (fun stats ->
+         assert (List.map (fun (s : share_statistics) -> s.statistics_post) stats = urns);
+         assert (List.length !Mock_http.requests = 2))
+       (fun err -> failwith err));
+  print_endline "✓ Share statistics per post, zero-filled and batched"
+
+let () =
+  print_endline "\n--- Page Community Management Tests ---";
+  test_parse_social_comments_page ();
+  test_get_comments_page_request ();
+  test_create_comment_as_page ();
+  test_member_profile_and_image ();
+  test_social_metadata ();
+  test_share_statistics ()
