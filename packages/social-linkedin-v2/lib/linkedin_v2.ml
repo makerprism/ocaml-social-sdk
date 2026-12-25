@@ -812,10 +812,19 @@ let parse_social_comment (json : Yojson.Basic.t) : (social_comment, string) Stdl
   | `Null | `Bool _ | `Int _ | `Float _ | `String _ | `List _ ->
       Stdlib.Error "comment is not an object"
 
-(** A comments page ([elements] plus [paging]). One unreadable element
-    fails the page instead of being dropped, so a caller never treats a
-    partial page as the whole conversation. *)
-let parse_social_comments_page body : (social_comment collection_response, string) Stdlib.result =
+(** A comments page as read: the comments that could be parsed, and how
+    many elements could not (no [id], no [actor], not an object). One bad
+    element no longer hides the rest of the page; a caller that needs the
+    whole conversation treats [skipped_elements > 0] as incomplete. *)
+type social_comments_page = {
+  page : social_comment collection_response;
+  skipped_elements : int;
+}
+
+(** A comments page ([elements] plus [paging]). [paging.count] counts every
+    element LinkedIn sent, skipped ones included, so [start + count] is the
+    next page's offset. *)
+let parse_social_comments_page body : (social_comments_page, string) Stdlib.result =
   match Yojson.Basic.from_string body with
   | exception Yojson.Json_error message -> Stdlib.Error ("comments response is not JSON: " ^ message)
   | `Assoc fields -> (
@@ -829,29 +838,49 @@ let parse_social_comments_page body : (social_comment collection_response, strin
       match elements with
       | Stdlib.Error _ as error -> error
       | Stdlib.Ok items ->
-          let rec parse acc = function
-            | [] -> Stdlib.Ok (List.rev acc)
-            | item :: rest -> (
+          let comments, skipped_elements =
+            List.fold_left
+              (fun (comments, skipped) item ->
                 match parse_social_comment item with
-                | Stdlib.Ok comment -> parse (comment :: acc) rest
-                | Stdlib.Error message -> Stdlib.Error message)
+                | Stdlib.Ok comment -> (comment :: comments, skipped)
+                | Stdlib.Error _ -> (comments, skipped + 1))
+              ([], 0) items
           in
-          Result.map
-            (fun comments ->
-              let paging =
-                Option.map
-                  (fun paging ->
-                    {
-                      start = Option.value (json_int_field paging "start") ~default:0;
-                      count = Option.value (json_int_field paging "count") ~default:(List.length comments);
-                      total = json_int_field paging "total";
-                    })
-                  (json_object_field fields "paging")
-              in
-              { elements = comments; paging; metadata = None })
-            (parse [] items))
+          let comments = List.rev comments in
+          let paging =
+            Option.map
+              (fun paging ->
+                {
+                  start = Option.value (json_int_field paging "start") ~default:0;
+                  count = Option.value (json_int_field paging "count") ~default:(List.length items);
+                  total = json_int_field paging "total";
+                })
+              (json_object_field fields "paging")
+          in
+          Stdlib.Ok { page = { elements = comments; paging; metadata = None }; skipped_elements })
   | `Null | `Bool _ | `Int _ | `Float _ | `String _ | `List _ ->
       Stdlib.Error "comments response is not an object"
+
+(** The thread URN and comment id of [urn:li:comment:(<thread>,<id>)];
+    [None] for anything else. A nested comment lives on its parent's
+    thread, so a caller can key a new nested comment the way a later read
+    will ([comment_urn_of ~object_urn:thread ~id]). *)
+let comment_urn_parts urn =
+  let prefix = "urn:li:comment:(" in
+  let prefix_length = String.length prefix in
+  let length = String.length urn in
+  if length <= prefix_length + 1
+     || (not (String.starts_with ~prefix urn))
+     || urn.[length - 1] <> ')'
+  then None
+  else
+    let inner = String.sub urn prefix_length (length - prefix_length - 1) in
+    match String.rindex_opt inner ',' with
+    | None -> None
+    | Some comma ->
+        let thread = String.sub inner 0 comma in
+        let id = String.sub inner (comma + 1) (String.length inner - comma - 1) in
+        if thread = "" || id = "" then None else Some (thread, id)
 
 (** Comments LinkedIn returns per page at most. *)
 let comments_max_page_size = 100

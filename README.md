@@ -404,7 +404,9 @@ Literal record constructors need `media = []`; existing field readers are unchan
 
 `social-linkedin-v2` reads and answers the comments on a Page's own posts
 with a token (`get_comments_page`, `create_comment` as the Page with an
-optional `parent_comment_urn`; LinkedIn nests one level), reads reaction and
+optional `parent_comment_urn`; LinkedIn nests one level; a page reports
+the elements it could not read in `skipped_elements` instead of failing),
+reads reaction and
 comment counts (`get_social_metadata`), resolves commenters
 (`get_member_profile`, `get_image_download` for the profile picture) and
 reads lifetime organic statistics per post (`get_share_statistics`, posts

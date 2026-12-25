@@ -6867,7 +6867,8 @@ let comments_body = {|{
 let test_parse_social_comments_page () =
   match parse_social_comments_page comments_body with
   | Error message -> failwith message
-  | Ok page ->
+  | Ok { page; skipped_elements } ->
+      assert (skipped_elements = 0);
       (match page.elements with
       | [ first; second ] ->
           (* The URN comes from object + id, not from commentUrn (LinkedIn's
@@ -6888,13 +6889,30 @@ let test_parse_social_comments_page () =
           assert (Option.is_some (comment_permalink second))
       | _ -> failwith "expected two comments");
       assert (match page.paging with Some { total = Some 7; _ } -> true | _ -> false);
-      (* One unreadable element fails the page. *)
-      (match parse_social_comments_page {|{"elements":[{"id":"1","message":{"text":"x"}}]}|} with
-      | Error message -> assert (string_contains message "actor")
-      | Ok _ -> failwith "expected a comment without actor to fail the page");
+      (* An unreadable element is skipped and counted; the rest of the
+         page is kept, and paging counts every element sent. *)
+      (match
+         parse_social_comments_page
+           {|{"elements":[{"id":"1","message":{"text":"x"}},{"id":"2","actor":"urn:li:person:p","object":"urn:li:activity:9"}]}|}
+       with
+      | Ok { page = { elements = [ kept ]; _ }; skipped_elements = 1 } ->
+          assert (kept.comment_urn = "urn:li:comment:(urn:li:activity:9,2)")
+      | Ok _ -> failwith "expected one kept and one skipped comment"
+      | Error message -> failwith message);
+      (match
+         parse_social_comments_page
+           {|{"elements":[{"id":"1"},{"id":"2","actor":"urn:li:person:p","object":"urn:li:activity:9"}],"paging":{"start":0}}|}
+       with
+      | Ok { page = { paging = Some { count = 2; _ }; _ }; skipped_elements = 1 } -> ()
+      | Ok _ | Error _ -> failwith "expected paging.count to include the skipped element");
       (match parse_social_comments_page {|{"paging":{"start":0,"count":0}}|} with
-      | Ok { elements = []; _ } -> ()
+      | Ok { page = { elements = []; _ }; skipped_elements = 0 } -> ()
       | _ -> failwith "expected an empty page");
+      assert (comment_urn_parts "urn:li:comment:(urn:li:activity:631,111)"
+              = Some ("urn:li:activity:631", "111"));
+      assert (comment_urn_parts "urn:li:share:1" = None);
+      assert (comment_urn_parts "urn:li:comment:(,1)" = None);
+      assert (comment_urn_parts "urn:li:comment:(urn:li:activity:1,)" = None);
       print_endline "✓ Comments page parsing"
 
 let test_get_comments_page_request () =
@@ -6904,7 +6922,7 @@ let test_get_comments_page_request () =
     ~count:500
     (handle_result
        (fun page ->
-         assert (List.length page.elements = 2);
+         assert (List.length page.page.elements = 2);
          match !Mock_http.requests with
          | [ ("GET", url, headers, _) ] ->
              assert (url = "https://api.linkedin.com/rest/socialActions/urn%3Ali%3Acomment%3A%28urn%3Ali%3Aactivity%3A631%2C111%29/comments?start=0&count=100");
