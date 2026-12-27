@@ -1981,8 +1981,10 @@ module Make_coordinated_for (Choice : API_CHOICE) (Config : COORDINATED_CONFIG) 
           on_result (Error (api_error_of_response response)))
       (fun err -> on_result (Error (network_error_of_string err)))
 
-  (** Step 1c: Create carousel container from child containers *)
-  let create_carousel_container ~ig_user_id ~access_token ~children_ids ~caption on_result =
+  (** Step 1c: Create carousel container from child containers.
+      [collaborators] belong on this parent container; the item containers do
+      not take them. *)
+  let create_carousel_container ~ig_user_id ~access_token ~children_ids ~caption ?(collaborators=[]) on_result =
     let url = Printf.sprintf "%s/%s/media" graph_api_base ig_user_id in
 
     let params = [
@@ -1990,6 +1992,7 @@ module Make_coordinated_for (Choice : API_CHOICE) (Config : COORDINATED_CONFIG) 
       ("children", String.concat "," children_ids);
       ("caption", caption);
     ] @
+    (tagging_params ~collaborators ()) @
     (* Add app secret proof if available *)
     (match compute_app_secret_proof ~access_token with
      | Some proof -> [("appsecret_proof", proof)]
@@ -2163,9 +2166,9 @@ module Make_coordinated_for (Choice : API_CHOICE) (Config : COORDINATED_CONFIG) 
   (** Post to Instagram with two-step process *)
   (* [collaborators] are Instagram usernames invited as co-authors. The
      invited account must accept before the post appears as co-authored.
-     Collaborators are only applied to single image/video posts: the Graph API
-     rejects the parameter on carousels ("param collaborators is not allowed"),
-     so it is ignored for multi-item posts.
+     Meta's IG User Media reference allows them on feed images, Reels and
+     carousels (up to 3, not on Stories). On a carousel they go on the parent
+     container.
      [media_info] declares what each item of [media_urls] is (see
      {!Social_media_info.align}). Without a declaration the kind comes from
      the URL's extension, and a URL without a recognized one is posted as a
@@ -2214,7 +2217,7 @@ module Make_coordinated_for (Choice : API_CHOICE) (Config : COORDINATED_CONFIG) 
                                   the Graph API does not support a location on
                                   carousels (only single image/video and Reels). *)
                                create_carousel_container ~ig_user_id ~access_token
-                                 ~children_ids ~caption:text
+                                 ~children_ids ~caption:text ~collaborators
                                  (function
                                    | Ok carousel_id ->
                                        (* Step 3: Poll carousel status and publish when ready *)

@@ -3095,6 +3095,31 @@ let test_ig_media_info_carousel () =
    | _ -> failwith "expected three carousel children");
   print_endline "PASS Instagram carousel children follow media_info"
 
+(* Collaborators go on the parent carousel container only. *)
+let test_carousel_collaborators () =
+  let bodies ?collaborators () =
+    ig_media_info_account ();
+    Mock_http.set_responses
+      (List.init 6 (fun i ->
+         { status = 200; headers = [];
+           body = Printf.sprintf {|{"id": "id_%d", "status_code": "FINISHED"}|} i }));
+    Instagram.post_single ~account_id:"acc" ~text:"t"
+      ~media_urls:[ "https://cdn.example.com/a.jpg"; "https://cdn.example.com/b.jpg" ]
+      ?collaborators (fun _ -> ());
+    ig_container_bodies ()
+  in
+  (match bodies ~collaborators:[ "alice"; "bob" ] () with
+   | child_1 :: child_2 :: parent :: _ ->
+       assert (form_field child_1 "collaborators" = None);
+       assert (form_field child_2 "collaborators" = None);
+       assert (form_field parent "media_type" = Some "CAROUSEL");
+       assert (form_field parent "collaborators" = Some {|["alice","bob"]|})
+   | _ -> failwith "expected two children and a parent container");
+  (match bodies () with
+   | _ :: _ :: parent :: _ -> assert (form_field parent "collaborators" = None)
+   | _ -> failwith "expected two children and a parent container");
+  print_endline "PASS Carousel collaborators on the parent container"
+
 let test_ig_media_info_story_and_reel () =
   let story ?media_info url () =
     Instagram.post_story ~account_id:"acc" ~media_url:url ?media_info (fun _ -> ())
@@ -3162,6 +3187,7 @@ let test_ig_media_info_thread () =
 let () =
   test_ig_media_info_post_single ();
   test_ig_media_info_carousel ();
+  test_carousel_collaborators ();
   test_ig_media_info_story_and_reel ();
   test_ig_media_info_length_mismatch ();
   test_ig_media_info_thread ()
