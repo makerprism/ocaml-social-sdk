@@ -5972,6 +5972,83 @@ let test_post_document_with_org_author () =
         | None -> failwith "No /rest/posts request found"))
       (fun err -> failwith ("Post document with org author failed: " ^ err)))
 
+let document_requests () =
+  List.rev_map (fun (method_, url, _, body) -> (method_, url, body)) !Mock_http.requests
+
+let document_registered =
+  { status = 200; body = {|{"value": {"document": "urn:li:document:D1", "uploadUrl": "https://api.linkedin.com/upload/doc"}}|}; headers = [] }
+
+let set_valid_document_credentials () =
+  Mock_config.reset ();
+  recorded_sleeps := [];
+  let expires_at =
+    Ptime.add_span (Ptime_clock.now ()) (Ptime.Span.of_int_s (30 * 86400))
+    |> Option.map Ptime.to_rfc3339
+  in
+  Mock_config.set_credentials ~account_id:"test_account"
+    ~credentials:
+      { access_token = "valid_token"; refresh_token = None; expires_at; auth_type = Bearer;
+        scope = None }
+
+(** A Page's document is uploaded from memory and posted once LinkedIn
+    reports it AVAILABLE. *)
+let test_post_document_data_waits_for_page () =
+  set_valid_document_credentials ();
+  let status value = { status = 200; body = Printf.sprintf {|{"status": "%s"}|} value; headers = [] } in
+  Mock_http.set_responses
+    [ document_registered; { status = 201; body = ""; headers = [] }; status "PROCESSING";
+      status "AVAILABLE"; { status = 201; body = ""; headers = [ ("x-restli-id", "urn:li:share:1") ] } ];
+  LinkedIn_with_sleep.post_document_data ~account_id:"test_account" ~text:"Slides"
+    ~document_data:"%PDF-1.4 bytes" ~document_title:"Q4" ~author_urn:"urn:li:organization:12345"
+    (handle_outcome
+       (fun post_id ->
+         assert (post_id = "urn:li:share:1");
+         match document_requests () with
+         | [ ("POST", init, _); ("PUT", _, uploaded); ("GET", check, _); ("GET", _, _);
+             ("POST", _, post) ] ->
+             assert (string_contains init "/rest/documents?action=initializeUpload");
+             assert (uploaded = "%PDF-1.4 bytes");
+             assert (string_contains check "/rest/documents/urn%3Ali%3Adocument%3AD1");
+             assert (string_contains post {|"title":"Q4"|});
+             assert (List.length !recorded_sleeps = 1);
+             print_endline "✓ Page document from memory waits until AVAILABLE"
+         | requests ->
+             failwith (Printf.sprintf "unexpected document requests (%d)" (List.length requests)))
+       (fun err -> failwith ("Post document data failed: " ^ err)))
+
+(** A member token cannot read the document's status: one wait, no read. *)
+let test_post_document_data_for_member () =
+  set_valid_document_credentials ();
+  Mock_http.set_responses
+    [ document_registered; { status = 201; body = ""; headers = [] };
+      { status = 201; body = {|{"id": "urn:li:share:2"}|}; headers = [] } ];
+  LinkedIn_with_sleep.post_document_data ~account_id:"test_account" ~text:"Slides"
+    ~document_data:"%PDF" ~document_title:"Q4" ~author_urn:"urn:li:person:abc"
+    (handle_outcome
+       (fun post_id ->
+         assert (post_id = "urn:li:share:2");
+         assert (List.for_all (fun (method_, _, _) -> method_ <> "GET") (document_requests ()));
+         assert (List.length !recorded_sleeps = 1);
+         print_endline "✓ Member document waits once without reading the status")
+       (fun err -> failwith ("Member document failed: " ^ err)))
+
+(** A document LinkedIn cannot process is a failure, not an empty post. *)
+let test_post_document_data_processing_failed () =
+  set_valid_document_credentials ();
+  Mock_http.set_responses
+    [ document_registered; { status = 201; body = ""; headers = [] };
+      { status = 200; body = {|{"status": "PROCESSING_FAILED"}|}; headers = [] } ];
+  LinkedIn_with_sleep.post_document_data ~account_id:"test_account" ~text:"Slides"
+    ~document_data:"broken" ~document_title:"Q4" ~author_urn:"urn:li:organization:12345"
+    (function
+      | Error_types.Failure _ ->
+          assert (
+            List.for_all (fun (_, url, _) -> not (string_contains url "/rest/posts"))
+              (document_requests ()));
+          print_endline "✓ Unprocessable document is not posted"
+      | Error_types.Success _ | Error_types.Partial_success _ ->
+          failwith "an unprocessable document was posted")
+
 (** Test: Register document upload uses /rest/documents *)
 let test_register_document_upload () =
   Mock_config.reset ();
@@ -6662,6 +6739,9 @@ let () =
 
   print_endline "\n--- Document/Carousel Post Tests ---";
   test_post_document ();
+  test_post_document_data_waits_for_page ();
+  test_post_document_data_for_member ();
+  test_post_document_data_processing_failed ();
   test_post_document_with_org_author ();
   test_register_document_upload ();
 

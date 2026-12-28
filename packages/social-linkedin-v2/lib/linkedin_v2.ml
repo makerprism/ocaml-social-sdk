@@ -2248,9 +2248,10 @@ module Make_coordinated_with_options (Config : COORDINATED_CONFIG) (Options : OP
                (redact_sensitive_payload response.body)))
       on_error
 
-  (** [GET /rest/videos/{urn}]: the video's processing status. *)
-  let get_video_status ~access_token ~video_urn on_success on_error =
-    let url = Printf.sprintf "%s/videos/%s" linkedin_rest_base (encode_urn_path_segment video_urn) in
+  let get_asset_status ~access_token ~collection ~asset_urn ~what on_success on_error =
+    let url =
+      Printf.sprintf "%s/%s/%s" linkedin_rest_base collection (encode_urn_path_segment asset_urn)
+    in
     let headers =
       [
         ("Authorization", Printf.sprintf "Bearer %s" access_token);
@@ -2266,9 +2267,14 @@ module Make_coordinated_with_options (Config : COORDINATED_CONFIG) (Options : OP
           | Error msg -> on_error msg
         else
           on_error
-            (Printf.sprintf "Failed to read video status (%d): %s" response.status
+            (Printf.sprintf "Failed to read %s status (%d): %s" what response.status
                (redact_sensitive_payload response.body)))
       on_error
+
+  (** [GET /rest/videos/{urn}]: the video's processing status. *)
+  let get_video_status ~access_token ~video_urn on_success on_error =
+    get_asset_status ~access_token ~collection:"videos" ~asset_urn:video_urn ~what:"video"
+      on_success on_error
 
   (** With {!OPTIONS.sleep}, wait until the video is [AVAILABLE], checking
       every {!video_status_poll_interval_seconds}. [PROCESSING_FAILED] is an
@@ -2316,6 +2322,44 @@ module Make_coordinated_with_options (Config : COORDINATED_CONFIG) (Options : OP
               on_error)
           on_error)
       on_error
+
+  (** Seconds between checks of an uploaded document's status. *)
+  let document_status_poll_interval_seconds = 5.0
+
+  (** Checks before a document post is created regardless: one minute. *)
+  let document_status_max_polls = 12
+
+  (** With {!OPTIONS.sleep}, give LinkedIn time to process an uploaded
+      document before it is posted. [GET /rest/documents/{urn}] answers with
+      the same statuses as videos. An organization token can read it; a
+      member's [w_member_social] token is write-only there, so a
+      person-owned document gets one fixed wait instead. An unreadable status
+      or [document_status_max_polls] checks end the wait and let the Posts
+      API decide; [PROCESSING_FAILED] is an error. *)
+  let wait_for_document_available ~access_token ~owner_urn ~document_urn on_ready on_error =
+    match Options.sleep with
+    | None -> on_ready ()
+    | Some sleep when is_person_urn owner_urn ->
+        sleep ~seconds:document_status_poll_interval_seconds on_ready on_error
+    | Some sleep ->
+        let rec check polls_left =
+          get_asset_status ~access_token ~collection:"documents" ~asset_urn:document_urn
+            ~what:"document"
+            (function
+              | Video_available | Video_status_other _ -> on_ready ()
+              | Video_processing_failed reason ->
+                  on_error
+                    (Printf.sprintf "LinkedIn could not process the document%s"
+                       (match reason with Some r -> ": " ^ r | None -> ""))
+              | Video_waiting_upload | Video_processing ->
+                  if polls_left <= 1 then on_ready ()
+                  else
+                    sleep ~seconds:document_status_poll_interval_seconds
+                      (fun () -> check (polls_left - 1))
+                      on_error)
+            (fun _status_error -> on_ready ())
+        in
+        check document_status_max_polls
 
   (** Upload already-downloaded bytes as [kind]; answers the asset URN. *)
   let upload_media_data ~access_token ~owner_urn ~kind ~media_data on_success on_error =
@@ -3979,6 +4023,114 @@ module Make_coordinated_with_options (Config : COORDINATED_CONFIG) (Options : OP
 
   (** {1 Document/Carousel Posts} *)
 
+  (* The document's bytes, or the outcome of failing to fetch them. *)
+  type document_source =
+    | Document_url of string
+    | Document_bytes of string
+
+  let connection_failure message =
+    Error_types.Failure (Error_types.Network_error (Error_types.Connection_failed message))
+
+  let post_document_from ~account_id ~text ~source ~document_title ?author_urn on_result =
+    let fail message = on_result (connection_failure message) in
+    let author_validation =
+      match author_urn with
+      | None -> Ok None
+      | Some explicit_author ->
+          (match validate_author_urn explicit_author with
+          | Some err -> Error err
+          | None -> Ok (Some explicit_author))
+    in
+    let create_post ~access_token ~author ~document_urn =
+      let post_body =
+        `Assoc
+          [
+            ("author", `String author);
+            ("commentary", `String (escape_little_text_format text));
+            ("visibility", `String "PUBLIC");
+            ( "distribution",
+              `Assoc
+                [
+                  ("feedDistribution", `String "MAIN_FEED");
+                  ("targetEntities", `List []);
+                  ("thirdPartyDistributionChannels", `List []);
+                ] );
+            ("lifecycleState", `String "PUBLISHED");
+            ( "content",
+              `Assoc
+                [
+                  ( "media",
+                    `Assoc
+                      [ ("id", `String document_urn); ("title", `String document_title) ] );
+                ] );
+          ]
+      in
+      Config.Http.post ~headers:(rest_json_headers ~access_token)
+        ~body:(Yojson.Basic.to_string post_body)
+        (linkedin_rest_base ^ "/posts")
+        (fun response ->
+          if is_success_status response.status then
+            let id_in_body =
+              match Yojson.Basic.from_string response.body with
+              | `Assoc fields -> (
+                  match List.assoc_opt "id" fields with Some (`String id) -> Some id | _ -> None)
+              | _ -> None
+              | exception Yojson.Json_error _ -> None
+            in
+            let post_id =
+              match id_in_body with
+              | Some id -> id
+              | None ->
+                  find_response_header response.headers "x-restli-id"
+                  |> Option.value ~default:"unknown"
+            in
+            on_result (Error_types.Success post_id)
+          else
+            let required_scopes =
+              if is_organization_urn author || is_organization_brand_urn author then
+                [ "w_organization_social" ]
+              else [ "w_member_social" ]
+            in
+            on_result
+              (Error_types.Failure
+                 (parse_api_error ~required_scopes ~status_code:response.status
+                    ~body:response.body)))
+        fail
+    in
+    let upload_and_post ~access_token ~author data =
+      upload_media_data ~access_token ~owner_urn:author ~kind:Document ~media_data:data
+        (fun document_urn ->
+          wait_for_document_available ~access_token ~owner_urn:author ~document_urn
+            (fun () -> create_post ~access_token ~author ~document_urn)
+            fail)
+        fail
+    in
+    let with_data on_data =
+      match source with
+      | Document_bytes data -> on_data data
+      | Document_url url ->
+          Config.Http.get ~headers:[] url
+            (fun response ->
+              if is_success_status response.status then on_data response.body
+              else
+                fail
+                  (Printf.sprintf "Failed to download document from %s (%d)" url response.status))
+            fail
+    in
+    match validate_post ~text (), author_validation with
+    | Error errs, _ -> on_result (Error_types.Failure (Error_types.Validation_error errs))
+    | _, Error err -> on_result (Error_types.Failure (Error_types.Internal_error err))
+    | Ok (), Ok validated_author_urn ->
+        ensure_valid_token ~account_id
+          (fun access_token ->
+            let publish author = with_data (upload_and_post ~access_token ~author) in
+            match validated_author_urn with
+            | Some author -> publish author
+            | None ->
+                get_person_urn ~access_token publish (fun err ->
+                    on_result (Error_types.Failure (Error_types.Internal_error err))))
+          (fun err -> on_result (Error_types.Failure err))
+
   (** Post a document (PDF carousel) to LinkedIn
 
       Uploads a document via /rest/documents and creates a post with document content.
@@ -3990,106 +4142,14 @@ module Make_coordinated_with_options (Config : COORDINATED_CONFIG) (Options : OP
       @param on_result Callback receiving the outcome with post ID
   *)
   let post_document ~account_id ~text ~document_url ~document_title ?author_urn on_result =
-    let author_validation =
-      match author_urn with
-      | None -> Ok None
-      | Some explicit_author ->
-          (match validate_author_urn explicit_author with
-          | Some err -> Error err
-          | None -> Ok (Some explicit_author))
-    in
-    match validate_post ~text (), author_validation with
-    | Error errs, _ ->
-        on_result (Error_types.Failure (Error_types.Validation_error errs))
-    | _, Error err ->
-        on_result (Error_types.Failure (Error_types.Internal_error err))
-    | Ok (), Ok validated_author_urn ->
-        ensure_valid_token ~account_id
-          (fun access_token ->
-            let resolve_author_urn on_success_author on_error_author =
-              match validated_author_urn with
-              | Some explicit_author -> on_success_author explicit_author
-              | None -> get_person_urn ~access_token on_success_author on_error_author
-            in
-            resolve_author_urn
-              (fun resolved_author_urn ->
-                (* Step 1: Download the document *)
-                Config.Http.get ~headers:[] document_url
-                  (fun doc_response ->
-                    if doc_response.status >= 200 && doc_response.status < 300 then
-                      (* Step 2: Register document upload *)
-                      register_upload ~access_token ~owner_urn:resolved_author_urn ~media_type:"document"
-                        (fun (document_urn, upload_url) ->
-                          (* Step 3: Upload the document binary *)
-                          upload_binary ~access_token ~upload_url ~media_data:doc_response.body
-                            (fun () ->
-                              (* Step 4: Create the post with document content *)
-                              let post_body = `Assoc [
-                                ("author", `String resolved_author_urn);
-                                ("commentary", `String (escape_little_text_format text));
-                                ("visibility", `String "PUBLIC");
-                                ("distribution", `Assoc [
-                                  ("feedDistribution", `String "MAIN_FEED");
-                                  ("targetEntities", `List []);
-                                  ("thirdPartyDistributionChannels", `List []);
-                                ]);
-                                ("lifecycleState", `String "PUBLISHED");
-                                ("content", `Assoc [
-                                  ("media", `Assoc [
-                                    ("id", `String document_urn);
-                                    ("title", `String document_title);
-                                  ]);
-                                ]);
-                              ] in
+    post_document_from ~account_id ~text ~source:(Document_url document_url) ~document_title
+      ?author_urn on_result
 
-                              let url = Printf.sprintf "%s/posts" linkedin_rest_base in
-                              let body = Yojson.Basic.to_string post_body in
-                              let headers = [
-                                ("Authorization", Printf.sprintf "Bearer %s" access_token);
-                                ("Content-Type", "application/json");
-                                ("X-Restli-Protocol-Version", "2.0.0");
-                                ("LinkedIn-Version", linkedin_version_header ());
-                              ] in
-
-                              Config.Http.post ~headers ~body url
-                                (fun response ->
-                                  if response.status >= 200 && response.status < 300 then
-                                    let post_id =
-                                      try
-                                        let json = Yojson.Basic.from_string response.body in
-                                        json |> Yojson.Basic.Util.member "id" |> Yojson.Basic.Util.to_string
-                                      with _ ->
-                                        (try List.assoc "x-restli-id" response.headers
-                                        with Not_found -> "unknown")
-                                    in
-                                    on_result (Error_types.Success post_id)
-                                  else
-                                    let required_scopes =
-                                      if is_organization_urn resolved_author_urn || is_organization_brand_urn resolved_author_urn
-                                      then ["w_organization_social"]
-                                      else ["w_member_social"]
-                                    in
-                                    on_result (Error_types.Failure
-                                      (parse_api_error ~required_scopes ~status_code:response.status ~body:response.body)))
-                                (fun err ->
-                                  on_result (Error_types.Failure
-                                    (Error_types.Network_error (Error_types.Connection_failed err)))))
-                            (fun err ->
-                              on_result (Error_types.Failure
-                                (Error_types.Network_error (Error_types.Connection_failed err)))))
-                        (fun err ->
-                          on_result (Error_types.Failure
-                            (Error_types.Network_error (Error_types.Connection_failed err))))
-                    else
-                      on_result (Error_types.Failure
-                        (Error_types.Network_error (Error_types.Connection_failed
-                          (Printf.sprintf "Failed to download document from %s (%d)" document_url doc_response.status)))))
-                  (fun err ->
-                    on_result (Error_types.Failure
-                      (Error_types.Network_error (Error_types.Connection_failed err)))))
-              (fun err -> on_result (Error_types.Failure (Error_types.Internal_error err)))
-          )
-          (fun err -> on_result (Error_types.Failure err))
+  (** {!post_document} for a document the caller already holds, such as a PDF
+      it generated: [document_data] is the file's bytes. *)
+  let post_document_data ~account_id ~text ~document_data ~document_title ?author_urn on_result =
+    post_document_from ~account_id ~text ~source:(Document_bytes document_data) ~document_title
+      ?author_urn on_result
 
   (** {1 Poll Posts} *)
 
