@@ -25,6 +25,50 @@ let timeout_message seconds =
    request bytes were written. *)
 exception Not_connected of string * exn
 
+(* Path and query exactly as [url] spells them, or [None] when [url] holds a
+   character a request line cannot carry (a space, raw UTF-8, a stray [%]). *)
+let literal_target url =
+  let length = String.length url in
+  let is_hex index =
+    index < length
+    && match url.[index] with '0' .. '9' | 'a' .. 'f' | 'A' .. 'F' -> true | _ -> false
+  in
+  let rec first_of chars index =
+    if index >= length || String.contains chars url.[index] then index
+    else first_of chars (index + 1)
+  in
+  let rec sendable index stop =
+    index >= stop
+    ||
+    match url.[index] with
+    | '%' -> is_hex (index + 1) && is_hex (index + 2) && sendable (index + 3) stop
+    | 'A' .. 'Z' | 'a' .. 'z' | '0' .. '9' -> sendable (index + 1) stop
+    | c -> String.contains "-._~!$&'()*+,;=:@/?" c && sendable (index + 1) stop
+  in
+  let authority_start =
+    match String.index_opt url ':' with
+    | Some colon when colon + 2 < length && url.[colon + 1] = '/' && url.[colon + 2] = '/' ->
+        Some (colon + 3)
+    | Some _ | None -> None
+  in
+  Option.bind authority_start (fun authority ->
+      let start = first_of "/?#" authority in
+      let stop = first_of "#" start in
+      if not (sendable start stop) then None
+      else
+        let target = String.sub url start (stop - start) in
+        Some (if String.starts_with ~prefix:"/" target then target else "/" ^ target))
+
+(** The request target sent for [url]. A caller's percent-encoding goes out
+    untouched: [Uri] decodes [%3A], [%28] or [%2C] in a path back to the bare
+    character, and LinkedIn's Rest.li answers a bare URN with 400 "Syntax
+    exception in path variables". A URL that is not fully encoded is encoded
+    by [Uri]. *)
+let request_target url =
+  match literal_target url with
+  | Some target -> target
+  | None -> Uri.path_and_query (Uri.of_string url)
+
 (** Cohttp-based HTTP client that implements the CPS interface, with a
     per-request deadline from [Options]. *)
 module Make_with_options (Options : OPTIONS) = struct
@@ -33,13 +77,6 @@ module Make_with_options (Options : OPTIONS) = struct
     let status = Cohttp.Response.status resp |> Cohttp.Code.code_of_status in
     let headers = Cohttp.Header.to_list (Cohttp.Response.headers resp) in
     { Social_core.status; headers; body = body_str }
-
-  (* The deadline covers reading the body, not only the headers: a server
-     that sends headers and then stalls must not hang the caller. *)
-  let fetch request =
-    let* resp, body = request () in
-    let* body_str = Cohttp_lwt.Body.to_string body in
-    Lwt.return (resp, body_str)
 
   (* A failure before the connection was up (name resolution, TCP connect,
      TLS handshake) proves no request bytes were written. Anything later (a
@@ -61,70 +98,109 @@ module Make_with_options (Options : OPTIONS) = struct
       (fun () ->
         let* resp, body_str =
           match deadline with
-          | None -> fetch request
-          | Some seconds -> Lwt_unix.with_timeout seconds (fun () -> fetch request)
+          | None -> request ()
+          | Some seconds -> Lwt_unix.with_timeout seconds request
         in
         Lwt.return (on_success (to_response resp body_str)))
       (fun exn -> Lwt.return (on_error (error_message ~deadline exn)))
 
-  (* Wait for the connection to be up before queueing the request: a
-     connection whose connect fails never fails the requests queued on it
-     (Cohttp's [create] leaves them pending), so a refused connect would
-     hang until the deadline, or forever without one. A connection still
-     being set up when the deadline cancels us is closed once it is up. *)
+  (* A connection still being set up when the deadline cancels us is closed
+     once it is up. *)
   let connect ~ctx endpoint =
     let connecting =
-      Lwt.apply (fun () -> Cohttp_lwt_unix.Connection.connect ~ctx endpoint) ()
+      Lwt.apply (fun () -> Cohttp_lwt_unix.Net.connect_endp ~ctx endpoint) ()
     in
     Lwt.catch
       (fun () -> Lwt.protected connecting)
       (function
         | Lwt.Canceled ->
-            Lwt.on_success connecting Cohttp_lwt_unix.Connection.close;
+            Lwt.on_success connecting (fun (_, ic, oc) -> Cohttp_lwt_unix.Net.close ic oc);
             Lwt.fail Lwt.Canceled
         | cause -> Lwt.fail (Not_connected ("connect", cause)))
 
-  (* Protect the uncancellable Cohttp request so cancellation reaches our
-     finalizer, including when the peer stalls before headers or mid-body. *)
-  let owned_request ~headers ?(body = `Empty) meth uri () =
-    let module Connection = Cohttp_lwt_unix.Connection in
+  (* One request and its whole response. Written here because Cohttp's
+     [Connection.call] only takes a [Uri.t], which cannot carry the caller's
+     encoding (see {!request_target}). *)
+  let exchange ~headers ~body meth url ic oc =
+    let module Request = Cohttp_lwt_unix.Request in
+    let module Response = Cohttp_lwt_unix.Response in
+    let encoding =
+      match Cohttp.Header.get_transfer_encoding headers with
+      | Cohttp.Transfer.Unknown -> Cohttp.Transfer.Fixed (Int64.of_int (String.length body))
+      | (Cohttp.Transfer.Fixed _ | Cohttp.Transfer.Chunked) as chosen -> chosen
+    in
+    let request =
+      { (Request.make ~encoding ~meth ~headers (Uri.of_string url)) with
+        resource = request_target url }
+    in
+    let write_body writer =
+      if body = "" then Lwt.return_unit else Request.write_body writer body
+    in
+    (* Read while still writing: a server may refuse a large upload before it
+       has taken all of it, and that answer is the one worth reporting. *)
+    let writing =
+      Lwt.catch
+        (fun () -> Lwt.map Result.ok (Request.write ~flush:true write_body request oc))
+        (fun cause -> Lwt.return (Error cause))
+    in
+    let* response = Response.read ic in
+    match response with
+    | `Eof -> (
+        let* written = writing in
+        match written with
+        | Error cause -> Lwt.fail cause
+        | Ok () -> Lwt.fail_with "connection closed before a response")
+    | `Invalid reason -> Lwt.fail_with ("unreadable response: " ^ reason)
+    | `Ok response -> (
+        match Response.has_body response with
+        | `No -> Lwt.return (response, "")
+        | `Yes | `Unknown ->
+            let reader = Response.make_body_reader response ic in
+            let received = Buffer.create 4096 in
+            let rec read () =
+              let* chunk = Response.read_body_chunk reader in
+              match chunk with
+              | Cohttp.Transfer.Chunk part ->
+                  Buffer.add_string received part;
+                  read ()
+              | Cohttp.Transfer.Final_chunk part ->
+                  Buffer.add_string received part;
+                  Lwt.return_unit
+              | Cohttp.Transfer.Done -> Lwt.return_unit
+            in
+            let* () = read () in
+            Lwt.return (response, Buffer.contents received))
+
+  (* Protected so cancellation reaches our finalizer at once, including when
+     the peer stalls before headers or mid-body. *)
+  let owned_request ~headers ?(body = "") meth url () =
     let ctx = Lazy.force Cohttp_lwt_unix.Net.default_ctx in
     let* endpoint =
       Lwt.catch
-        (fun () -> Cohttp_lwt_unix.Net.resolve ~ctx uri)
+        (fun () -> Cohttp_lwt_unix.Net.resolve ~ctx (Uri.of_string url))
         (fun cause -> Lwt.fail (Not_connected ("name resolution", cause)))
     in
-    let* connection = connect ~ctx endpoint in
+    let* _, ic, oc = connect ~ctx endpoint in
     Lwt.finalize
-      (fun () ->
-        let* resp, body_str =
-          Lwt.protected (fetch (fun () ->
-            Connection.call connection ~headers ~body meth uri))
-        in
-        Lwt.return (resp, `String body_str))
-      (fun () -> Connection.close connection; Lwt.return_unit)
+      (fun () -> Lwt.protected (exchange ~headers ~body meth url ic oc))
+      (fun () -> Cohttp_lwt_unix.Net.close ic oc; Lwt.return_unit)
 
   let header_of_option = function
     | Some h -> Cohttp.Header.of_list h
     | None -> Cohttp.Header.init ()
 
-  let body_of_option = function
-    | Some b -> `String b
-    | None -> `Empty
-
   let get ?headers url on_success on_error =
     let headers = header_of_option headers in
     ignore
       (run
-         (owned_request ~headers `GET (Uri.of_string url))
+         (owned_request ~headers `GET url)
          on_success on_error)
 
   let post ?headers ?body url on_success on_error =
     let headers = header_of_option headers in
-    let body = body_of_option body in
     Lwt.async (fun () ->
       run
-        (owned_request ~headers ~body `POST (Uri.of_string url))
+        (owned_request ~headers ?body `POST url)
         on_success on_error)
 
   let post_multipart ?headers ~parts url on_success on_error =
@@ -159,22 +235,21 @@ module Make_with_options (Options : OPTIONS) = struct
 
     Lwt.async (fun () ->
       run
-        (owned_request ~headers ~body:(`String body_str) `POST (Uri.of_string url))
+        (owned_request ~headers ~body:body_str `POST url)
         on_success on_error)
 
   let put ?headers ?body url on_success on_error =
     let headers = header_of_option headers in
-    let body = body_of_option body in
     Lwt.async (fun () ->
       run
-        (owned_request ~headers ~body `PUT (Uri.of_string url))
+        (owned_request ~headers ?body `PUT url)
         on_success on_error)
 
   let delete ?headers url on_success on_error =
     let headers = header_of_option headers in
     Lwt.async (fun () ->
       run
-        (owned_request ~headers `DELETE (Uri.of_string url))
+        (owned_request ~headers `DELETE url)
         on_success on_error)
 end
 
