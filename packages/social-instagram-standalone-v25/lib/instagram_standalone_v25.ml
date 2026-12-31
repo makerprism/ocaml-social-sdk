@@ -1513,6 +1513,12 @@ module Make_coordinated_for (Choice : API_CHOICE) (Config : COORDINATED_CONFIG) 
         (Error_types.Internal_error
            (Printf.sprintf "Failed to parse media insights: %s" (Printexc.to_string e)))
 
+  let token_query_params ~access_token =
+    ("access_token", [ access_token ])
+    :: (match compute_app_secret_proof ~access_token with
+        | Some proof -> [ ("appsecret_proof", [ proof ]) ]
+        | None -> [])
+
   let get_account_audience_insights ~id ~access_token ~since ~until on_result =
     let params =
       [
@@ -1520,8 +1526,8 @@ module Make_coordinated_for (Choice : API_CHOICE) (Config : COORDINATED_CONFIG) 
         ("period", [ "day" ]);
         ("since", [ since ]);
         ("until", [ until ]);
-        ("access_token", [ access_token ]);
       ]
+      @ token_query_params ~access_token
     in
     let query = Uri.encoded_of_query params in
     let url = Printf.sprintf "%s/%s/insights?%s" graph_api_base id query in
@@ -1532,7 +1538,7 @@ module Make_coordinated_for (Choice : API_CHOICE) (Config : COORDINATED_CONFIG) 
           on_result
             (parse_account_audience_insights_response ~account_id:id ~since ~until
                response.body)
-        else on_result (Error (api_error_of_response ~required_permissions:["instagram_business_manage_insights"] response)))
+        else on_result (Error (api_error_of_response ~required_permissions:[Api.permission_name api Api.Manage_insights] response)))
       (fun err -> on_result (Error (network_error_of_string err)))
 
   let get_account_audience_insights_canonical ~id ~access_token ~since ~until on_result =
@@ -1550,8 +1556,8 @@ module Make_coordinated_for (Choice : API_CHOICE) (Config : COORDINATED_CONFIG) 
         ("period", [ "day" ]);
         ("since", [ since ]);
         ("until", [ until ]);
-        ("access_token", [ access_token ]);
       ]
+      @ token_query_params ~access_token
     in
     let query = Uri.encoded_of_query params in
     let url = Printf.sprintf "%s/%s/insights?%s" graph_api_base id query in
@@ -1562,7 +1568,7 @@ module Make_coordinated_for (Choice : API_CHOICE) (Config : COORDINATED_CONFIG) 
           on_result
             (parse_account_engagement_insights_response ~account_id:id ~since ~until
                response.body)
-        else on_result (Error (api_error_of_response ~required_permissions:["instagram_business_manage_insights"] response)))
+        else on_result (Error (api_error_of_response ~required_permissions:[Api.permission_name api Api.Manage_insights] response)))
       (fun err -> on_result (Error (network_error_of_string err)))
 
   let get_account_engagement_insights_canonical ~id ~access_token ~since ~until on_result =
@@ -1591,8 +1597,8 @@ module Make_coordinated_for (Choice : API_CHOICE) (Config : COORDINATED_CONFIG) 
     let params =
       [
         ("metric", [ String.concat "," metric_names ]);
-        ("access_token", [ access_token ]);
       ]
+      @ token_query_params ~access_token
     in
     let query = Uri.encoded_of_query params in
     let url = Printf.sprintf "%s/%s/insights?%s" graph_api_base post_id query in
@@ -1603,7 +1609,7 @@ module Make_coordinated_for (Choice : API_CHOICE) (Config : COORDINATED_CONFIG) 
           on_result (parse_media_insights_response ~post_id response.body)
         else if Option.fold ~none:false ~some:(fun product -> story_below_threshold product response) media_product then
           on_result (parse_media_insights_response ~post_id "{\"data\":[]}")
-        else on_result (Error (api_error_of_response ~required_permissions:["instagram_business_manage_insights"] response)))
+        else on_result (Error (api_error_of_response ~required_permissions:[Api.permission_name api Api.Manage_insights] response)))
       (fun err -> on_result (Error (network_error_of_string err)))
 
   let get_media_insights_canonical ?media_product ~post_id ~access_token on_result =
@@ -1645,7 +1651,7 @@ module Make_coordinated_for (Choice : API_CHOICE) (Config : COORDINATED_CONFIG) 
       reads of this package. *)
 
   let get_parsed ?(is_empty_response = fun _ -> false)
-      ?(required_permissions = ["instagram_business_manage_insights"]) ~what url parse on_result =
+      ?(required_permissions = [Api.permission_name api Api.Manage_insights]) ~what url parse on_result =
     Config.Http.get url
       (fun response ->
         update_rate_limits response;
@@ -1685,8 +1691,8 @@ module Make_coordinated_for (Choice : API_CHOICE) (Config : COORDINATED_CONFIG) 
     | [] ->
         get_parsed ~is_empty_response:(story_below_threshold media_product) ~what:"media insights"
           (insights_url ~id:post_id
-             [ ("metric", [ String.concat "," (List.map Insights.media_metric_to_string metrics) ]);
-               ("access_token", [ access_token ]) ])
+             (("metric", [ String.concat "," (List.map Insights.media_metric_to_string metrics) ])
+              :: token_query_params ~access_token))
           Insights.parse_media_insights on_result
 
   (** {!get_media_metrics} with the account's stored token. *)
@@ -1704,12 +1710,12 @@ module Make_coordinated_for (Choice : API_CHOICE) (Config : COORDINATED_CONFIG) 
       on_result =
     get_parsed ~what:"account insights"
       (insights_url ~id
-         [ ("metric", [ String.concat "," (List.map Insights.account_metric_to_string metrics) ]);
-           ("metric_type", [ "total_value" ]);
-           ("period", [ "day" ]);
-           ("since", [ since ]);
-           ("until", [ until ]);
-           ("access_token", [ access_token ]) ])
+         ([ ("metric", [ String.concat "," (List.map Insights.account_metric_to_string metrics) ]);
+            ("metric_type", [ "total_value" ]);
+            ("period", [ "day" ]);
+            ("since", [ since ]);
+            ("until", [ until ]) ]
+          @ token_query_params ~access_token))
       Insights.parse_account_totals on_result
 
   (** {!get_account_totals} for the stored account's IG user. *)
@@ -1730,11 +1736,11 @@ module Make_coordinated_for (Choice : API_CHOICE) (Config : COORDINATED_CONFIG) 
   let get_daily_follower_changes ~id ~access_token ~since ~until on_result =
     get_parsed ~what:"follower_count insights"
       (insights_url ~id
-         [ ("metric", [ "follower_count" ]);
-           ("period", [ "day" ]);
-           ("since", [ since ]);
-           ("until", [ until ]);
-           ("access_token", [ access_token ]) ])
+         ([ ("metric", [ "follower_count" ]);
+            ("period", [ "day" ]);
+            ("since", [ since ]);
+            ("until", [ until ]) ]
+          @ token_query_params ~access_token))
       Insights.parse_follower_changes on_result
 
   (** {!get_daily_follower_changes} for the stored account's IG user. *)
@@ -1751,11 +1757,11 @@ module Make_coordinated_for (Choice : API_CHOICE) (Config : COORDINATED_CONFIG) 
       [id] may be ["me"].
       {{:https://developers.facebook.com/docs/instagram-platform/instagram-graph-api/reference/ig-user}} *)
   let get_account_counts ~id ~access_token on_result =
-    get_parsed ~required_permissions:["instagram_business_basic"] ~what:"account counts"
+    get_parsed ~required_permissions:[Api.permission_name api Api.Basic] ~what:"account counts"
       (Printf.sprintf "%s/%s?%s" graph_api_base (Uri.pct_encode id)
          (Uri.encoded_of_query
-            [ ("fields", [ String.concat "," Insights.account_count_fields ]);
-              ("access_token", [ access_token ]) ]))
+            (("fields", [ String.concat "," Insights.account_count_fields ])
+             :: token_query_params ~access_token)))
       Insights.parse_account_counts on_result
 
   (** {!get_account_counts} for the stored account's IG user. *)

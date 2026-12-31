@@ -3184,10 +3184,53 @@ let test_ig_media_info_thread () =
   ig_assert_image body;
   print_endline "PASS Instagram post_thread forwards media_info_per_post"
 
+let test_unified_insights_appsecret_proof () =
+  let expected_proof =
+    Digestif.SHA256.(hmac_string ~key:"fb-app-secret" "EAAunified" |> to_hex)
+  in
+  let setup body =
+    Mock_config.reset ();
+    Mock_http.reset ();
+    Mock_config.set_env "FACEBOOK_APP_SECRET" "fb-app-secret";
+    Mock_http.set_response { status = 200; headers = []; body }
+  in
+  setup {|{"data":[{"name":"views","period":"day","total_value":{"value":10}}]}|};
+  Instagram_unified.get_account_totals ~id:"17841400000000001"
+    ~access_token:"EAAunified" ~since:"1" ~until:"2" (function
+      | Ok _ -> ()
+      | Error e -> failwith (Error_types.error_to_string e));
+  let uri = single_get_uri () in
+  assert (Uri.host uri = Some "graph.facebook.com");
+  assert (Uri.get_query_param uri "appsecret_proof" = Some expected_proof);
+
+  setup {|{"data":[{"name":"reach","period":"lifetime","values":[{"value":5}]}]}|};
+  Instagram_unified.get_media_metrics ~post_id:"media_1" ~access_token:"EAAunified"
+    ~media_product:Insights.Feed (function
+      | Ok _ -> ()
+      | Error e -> failwith (Error_types.error_to_string e));
+  assert (Uri.get_query_param (single_get_uri ()) "appsecret_proof" = Some expected_proof);
+
+  setup {|{"data":[{"name":"follower_count","period":"day","values":[{"value":2,"end_time":"2026-12-31T08:00:00+0000"}]}]}|};
+  Instagram_unified.get_daily_follower_changes ~id:"17841400000000001"
+    ~access_token:"EAAunified" ~since:"1" ~until:"2" (function
+      | Ok _ -> ()
+      | Error e -> failwith (Error_types.error_to_string e));
+  assert (Uri.get_query_param (single_get_uri ()) "appsecret_proof" = Some expected_proof);
+
+  setup {|{"id":"17841400000000001","followers_count":100,"follows_count":10,"media_count":5}|};
+  Instagram_unified.get_account_counts ~id:"17841400000000001"
+    ~access_token:"EAAunified" (function
+      | Ok _ -> ()
+      | Error e -> failwith (Error_types.error_to_string e));
+  assert (Uri.get_query_param (single_get_uri ()) "appsecret_proof" = Some expected_proof);
+
+  print_endline "PASS Unified Login insights and account counts send appsecret_proof"
+
 let () =
   test_ig_media_info_post_single ();
   test_ig_media_info_carousel ();
   test_carousel_collaborators ();
   test_ig_media_info_story_and_reel ();
   test_ig_media_info_length_mismatch ();
-  test_ig_media_info_thread ()
+  test_ig_media_info_thread ();
+  test_unified_insights_appsecret_proof ()
