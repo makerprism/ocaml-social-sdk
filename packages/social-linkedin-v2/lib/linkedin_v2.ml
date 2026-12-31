@@ -1145,6 +1145,107 @@ let parse_share_statistics ~post_urns body : (share_statistics list, string) Std
     the request URL short. *)
 let share_statistics_batch_size = 20
 
+(** Parse the authenticated member's basic profile from [GET /v2/me]
+    ([r_basicprofile] scope). Rejects missing, empty, or ["private"] ids. *)
+let parse_authenticated_member_profile body : (member_profile, string) Stdlib.result =
+  match Yojson.Basic.from_string body with
+  | exception Yojson.Json_error message ->
+      Stdlib.Error ("authenticated member profile response is not JSON: " ^ message)
+  | `Assoc fields -> (
+      match json_string_field fields "id" with
+      | None -> Stdlib.Error "authenticated member profile response has no id"
+      | Some person_id ->
+          let trimmed = String.trim person_id in
+          if trimmed = "" || String.equal trimmed "private" then
+            Stdlib.Error "authenticated member profile response has invalid id"
+          else parse_member_profile ~person_id:trimmed body)
+  | `Null | `Bool _ | `Int _ | `Float _ | `String _ | `List _ ->
+      Stdlib.Error "authenticated member profile response is not an object"
+
+(** Metric types supported by [GET /rest/memberCreatorPostAnalytics]
+    ([r_member_postAnalytics] scope). LinkedIn queries one metric type per
+    request. *)
+type member_post_metric_type =
+  | Member_impressions
+  | Member_reached
+  | Member_reactions
+  | Member_comments
+  | Member_reshares
+
+let member_post_metric_query_type = function
+  | Member_impressions -> "IMPRESSION"
+  | Member_reached -> "MEMBERS_REACHED"
+  | Member_reactions -> "REACTION"
+  | Member_comments -> "COMMENT"
+  | Member_reshares -> "RESHARE"
+
+(** Lifetime post analytics of an authenticated member's own post from
+    [GET /rest/memberCreatorPostAnalytics?q=entity&aggregation=TOTAL]. *)
+type member_post_analytics = {
+  member_post_urn : string;
+  member_impressions : int;
+  member_reached : int;
+  member_reactions : int;
+  member_comments : int;
+  member_reshares : int;
+}
+
+(** Encode a share or ugcPost URN as the Rest.li [entity] tuple parameter for
+    [memberCreatorPostAnalytics]: [(share:<urn>)] or [(ugc:<urn>)]. *)
+let member_analytics_entity_param post_urn : (string, string) Stdlib.result =
+  let trimmed = String.trim post_urn in
+  if String.equal trimmed post_urn
+     && String.starts_with ~prefix:"urn:li:share:" post_urn
+     && String.length post_urn > String.length "urn:li:share:"
+  then Stdlib.Ok (Printf.sprintf "(share:%s)" (encode_urn_component post_urn))
+  else if String.equal trimmed post_urn
+          && String.starts_with ~prefix:"urn:li:ugcPost:" post_urn
+          && String.length post_urn > String.length "urn:li:ugcPost:"
+  then Stdlib.Ok (Printf.sprintf "(ugc:%s)" (encode_urn_component post_urn))
+  else
+    Stdlib.Error
+      (Printf.sprintf "expected urn:li:share:... or urn:li:ugcPost:..., got: %S" post_urn)
+
+(** Parse [GET /rest/memberFollowersCount?q=me]. Empty [elements] counts as 0. *)
+let parse_member_followers_count body : (int, string) Stdlib.result =
+  match Yojson.Basic.from_string body with
+  | exception Yojson.Json_error message ->
+      Stdlib.Error ("member followers count response is not JSON: " ^ message)
+  | `Assoc fields -> (
+      match List.assoc_opt "elements" fields with
+      | Some (`List []) -> Stdlib.Ok 0
+      | Some (`List (`Assoc element :: _)) -> (
+          match json_int_field element "memberFollowersCount" with
+          | Some count -> Stdlib.Ok (max 0 count)
+          | None -> Stdlib.Error "member followers count element has no memberFollowersCount")
+      | Some (`List _) -> Stdlib.Error "member followers count element is not an object"
+      | Some (`Null | `Bool _ | `Int _ | `Float _ | `String _ | `Assoc _) | None ->
+          Stdlib.Error "member followers count response has no elements list")
+  | `Null | `Bool _ | `Int _ | `Float _ | `String _ | `List _ ->
+      Stdlib.Error "member followers count response is not an object"
+
+(** Parse [GET /rest/memberCreatorPostAnalytics] for a single [queryType].
+    Sums [count] across [elements] (0 when LinkedIn returns an empty list). *)
+let parse_member_post_metric_count body : (int, string) Stdlib.result =
+  match Yojson.Basic.from_string body with
+  | exception Yojson.Json_error message ->
+      Stdlib.Error ("member post analytics response is not JSON: " ^ message)
+  | `Assoc fields -> (
+      match List.assoc_opt "elements" fields with
+      | Some (`List items) ->
+          let sum_element acc = function
+            | `Assoc element -> (
+                match json_int_field element "count" with
+                | Some n -> acc + max 0 n
+                | None -> acc)
+            | `Null | `Bool _ | `Int _ | `Float _ | `String _ | `List _ -> acc
+          in
+          Stdlib.Ok (List.fold_left sum_element 0 items)
+      | Some (`Null | `Bool _ | `Int _ | `Float _ | `String _ | `Assoc _) | None ->
+          Stdlib.Error "member post analytics response has no elements list")
+  | `Null | `Bool _ | `Int _ | `Float _ | `String _ | `List _ ->
+      Stdlib.Error "member post analytics response is not an object"
+
 (** {1 Media kinds}
 
     LinkedIn uploads images, videos and documents through three different
@@ -3991,6 +4092,94 @@ module Make_coordinated_with_options (Config : COORDINATED_CONFIG) (Options : OP
                   | Error _ as error -> on_result error)
         in
         fetch [] (batches [] post_urns)
+
+  (** Authenticated member's basic profile ([GET /v2/me], [r_basicprofile]).
+      Used by Community Management apps that do not carry OpenID Connect
+      scopes; the returned [person_id] is scoped to this LinkedIn app. *)
+  let get_authenticated_member_profile ~access_token on_result =
+    let headers =
+      [
+        ("Authorization", Printf.sprintf "Bearer %s" access_token);
+        ("X-Restli-Protocol-Version", "2.0.0");
+      ]
+    in
+    Config.Http.get ~headers (linkedin_api_base ^ "/me")
+      (fun response ->
+        if is_success_status response.status then
+          match parse_authenticated_member_profile response.body with
+          | Stdlib.Ok profile -> on_result (Ok profile)
+          | Stdlib.Error message ->
+              on_result
+                (Error
+                   (Error_types.Internal_error
+                      ("Failed to parse authenticated member profile: " ^ message)))
+        else
+          on_result
+            (Error
+               (parse_api_error ~required_scopes:[ "r_basicprofile" ]
+                  ~status_code:response.status ~body:response.body)))
+      (fun err -> on_result (Error (network_failure err)))
+
+  (** Lifetime follower count of the authenticated member
+      ([GET /rest/memberFollowersCount?q=me], [r_member_profileAnalytics]). *)
+  let get_member_followers_count ~access_token on_result =
+    get_parsed ~access_token ~required_scopes:[ "r_member_profileAnalytics" ]
+      ~what:"member followers count" ~parse:parse_member_followers_count
+      (linkedin_rest_base ^ "/memberFollowersCount?q=me")
+      on_result
+
+  (** One lifetime metric of an authenticated member's post
+      ([GET /rest/memberCreatorPostAnalytics?q=entity&aggregation=TOTAL],
+      [r_member_postAnalytics]). Accepts [urn:li:share:...] or
+      [urn:li:ugcPost:...]. *)
+  let get_member_post_metric ~access_token ~post_urn ~metric on_result =
+    match member_analytics_entity_param post_urn with
+    | Stdlib.Error message ->
+        on_result (Error (Error_types.Validation_error [ Error_types.Invalid_url message ]))
+    | Stdlib.Ok entity ->
+        let url =
+          Printf.sprintf
+            "%s/memberCreatorPostAnalytics?q=entity&entity=%s&queryType=%s&aggregation=TOTAL"
+            linkedin_rest_base entity (member_post_metric_query_type metric)
+        in
+        get_parsed ~access_token ~required_scopes:[ "r_member_postAnalytics" ]
+          ~what:"member post analytics" ~parse:parse_member_post_metric_count url on_result
+
+  (** Lifetime impressions, reach, reactions, comments, and reshares of one
+      authenticated member post. LinkedIn requires one HTTP request per
+      metric type (5 requests total), short-circuiting on error. *)
+  let get_member_post_analytics ~access_token ~post_urn on_result =
+    get_member_post_metric ~access_token ~post_urn ~metric:Member_impressions
+      (function
+        | Error _ as err -> on_result err
+        | Ok member_impressions ->
+            get_member_post_metric ~access_token ~post_urn ~metric:Member_reached
+              (function
+                | Error _ as err -> on_result err
+                | Ok member_reached ->
+                    get_member_post_metric ~access_token ~post_urn ~metric:Member_reactions
+                      (function
+                        | Error _ as err -> on_result err
+                        | Ok member_reactions ->
+                            get_member_post_metric ~access_token ~post_urn ~metric:Member_comments
+                              (function
+                                | Error _ as err -> on_result err
+                                | Ok member_comments ->
+                                    get_member_post_metric ~access_token ~post_urn
+                                      ~metric:Member_reshares
+                                      (function
+                                        | Error _ as err -> on_result err
+                                        | Ok member_reshares ->
+                                            on_result
+                                              (Ok
+                                                 {
+                                                   member_post_urn = post_urn;
+                                                   member_impressions;
+                                                   member_reached;
+                                                   member_reactions;
+                                                   member_comments;
+                                                   member_reshares;
+                                                 }))))))
 
   (** {1 Post Deletion} *)
 

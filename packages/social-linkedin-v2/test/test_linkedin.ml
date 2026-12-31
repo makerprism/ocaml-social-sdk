@@ -7182,6 +7182,94 @@ let test_share_statistics () =
        (fun err -> failwith err));
   print_endline "✓ Share statistics per post, zero-filled and batched"
 
+let test_member_analytics_and_basic_profile () =
+  (* Authenticated member profile via /v2/me (r_basicprofile) *)
+  Mock_config.reset ();
+  Mock_http.set_response
+    { status = 200;
+      body = {|{"id":"yrZCpj2Z12","localizedFirstName":"Sabine","localizedLastName":"Schmaltz","vanityName":"sabine-s","profilePicture":{"displayImage":"urn:li:digitalmediaAsset:D123"}}|};
+      headers = [] };
+  LinkedIn.get_authenticated_member_profile ~access_token:"tok"
+    (handle_result
+       (fun profile ->
+         assert (profile.person_id = "yrZCpj2Z12");
+         assert (member_display_name profile = Some "Sabine Schmaltz");
+         assert (profile.vanity_name = Some "sabine-s");
+         assert (Option.bind profile.picture_urn image_urn_of_display_image = Some "urn:li:image:D123");
+         match !Mock_http.requests with
+         | [ ("GET", url, headers, _) ] ->
+             assert (url = "https://api.linkedin.com/v2/me");
+             assert (find_header headers "Authorization" = Some "Bearer tok")
+         | _ -> failwith "expected one GET /v2/me")
+       (fun err -> failwith err));
+  assert (Result.is_error (parse_authenticated_member_profile {|{"id":"private"}|}));
+  assert (Result.is_error (parse_authenticated_member_profile {|{"localizedFirstName":"NoId"}|}));
+
+  (* Member followers count *)
+  Mock_config.reset ();
+  Mock_http.set_response
+    { status = 200; body = {|{"elements":[{"memberFollowersCount":1842}],"paging":{"count":10,"start":0}}|}; headers = [] };
+  LinkedIn.get_member_followers_count ~access_token:"tok"
+    (handle_result
+       (fun count ->
+         assert (count = 1842);
+         match !Mock_http.requests with
+         | [ ("GET", url, headers, _) ] ->
+             assert (url = "https://api.linkedin.com/rest/memberFollowersCount?q=me");
+             assert (find_header headers "LinkedIn-Version" <> None)
+         | _ -> failwith "expected one GET memberFollowersCount")
+       (fun err -> failwith err));
+  assert (parse_member_followers_count {|{"elements":[]}|} = Ok 0);
+
+  (* Member post analytics: share URN queries 5 metrics in order *)
+  Mock_config.reset ();
+  Mock_http.set_responses
+    [
+      { status = 200; body = {|{"elements":[{"count":912,"metricType":{"x":"IMPRESSION"}}]}|}; headers = [] };
+      { status = 200; body = {|{"elements":[{"count":640,"metricType":"MEMBERS_REACHED"}]}|}; headers = [] };
+      { status = 200; body = {|{"elements":[{"count":27}]}|}; headers = [] };
+      { status = 200; body = {|{"elements":[]}|}; headers = [] };
+      { status = 200; body = {|{"elements":[{"count":4}]}|}; headers = [] };
+    ];
+  LinkedIn.get_member_post_analytics ~access_token:"tok" ~post_urn:"urn:li:share:7325786486870552578"
+    (handle_result
+       (fun stats ->
+         assert (stats.member_post_urn = "urn:li:share:7325786486870552578");
+         assert (stats.member_impressions = 912);
+         assert (stats.member_reached = 640);
+         assert (stats.member_reactions = 27);
+         assert (stats.member_comments = 0);
+         assert (stats.member_reshares = 4);
+         let urls = List.map (fun (_, url, _, _) -> url) (List.rev !Mock_http.requests) in
+         assert (urls = [
+           "https://api.linkedin.com/rest/memberCreatorPostAnalytics?q=entity&entity=(share:urn%3Ali%3Ashare%3A7325786486870552578)&queryType=IMPRESSION&aggregation=TOTAL";
+           "https://api.linkedin.com/rest/memberCreatorPostAnalytics?q=entity&entity=(share:urn%3Ali%3Ashare%3A7325786486870552578)&queryType=MEMBERS_REACHED&aggregation=TOTAL";
+           "https://api.linkedin.com/rest/memberCreatorPostAnalytics?q=entity&entity=(share:urn%3Ali%3Ashare%3A7325786486870552578)&queryType=REACTION&aggregation=TOTAL";
+           "https://api.linkedin.com/rest/memberCreatorPostAnalytics?q=entity&entity=(share:urn%3Ali%3Ashare%3A7325786486870552578)&queryType=COMMENT&aggregation=TOTAL";
+           "https://api.linkedin.com/rest/memberCreatorPostAnalytics?q=entity&entity=(share:urn%3Ali%3Ashare%3A7325786486870552578)&queryType=RESHARE&aggregation=TOTAL";
+         ]))
+       (fun err -> failwith err));
+
+  (* ugcPost URN uses (ugc:...) entity wrapper *)
+  Mock_config.reset ();
+  Mock_http.set_response { status = 200; body = {|{"elements":[{"count":15}]}|}; headers = [] };
+  LinkedIn.get_member_post_metric ~access_token:"tok" ~post_urn:"urn:li:ugcPost:99" ~metric:Member_impressions
+    (handle_result
+       (fun count ->
+         assert (count = 15);
+         match !Mock_http.requests with
+         | [ ("GET", url, _, _) ] ->
+             assert (url = "https://api.linkedin.com/rest/memberCreatorPostAnalytics?q=entity&entity=(ugc:urn%3Ali%3AugcPost%3A99)&queryType=IMPRESSION&aggregation=TOTAL")
+         | _ -> failwith "expected one GET")
+       (fun err -> failwith err));
+
+  (* Activity URN rejected before any HTTP call *)
+  Mock_config.reset ();
+  LinkedIn.get_member_post_analytics ~access_token:"tok" ~post_urn:"urn:li:activity:123" (function
+    | Error (Error_types.Validation_error _) -> assert (!Mock_http.requests = [])
+    | _ -> failwith "expected Validation_error for activity URN");
+  print_endline "✓ Member basic profile, followers count, and post analytics"
+
 let () =
   print_endline "\n--- Page Community Management Tests ---";
   test_parse_social_comments_page ();
@@ -7189,4 +7277,5 @@ let () =
   test_create_comment_as_page ();
   test_member_profile_and_image ();
   test_social_metadata ();
-  test_share_statistics ()
+  test_share_statistics ();
+  test_member_analytics_and_basic_profile ()
