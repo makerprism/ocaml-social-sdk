@@ -1246,6 +1246,115 @@ let parse_member_post_metric_count body : (int, string) Stdlib.result =
   | `Null | `Bool _ | `Int _ | `Float _ | `String _ | `List _ ->
       Stdlib.Error "member post analytics response is not an object"
 
+(** Parse [GET /rest/networkSizes/{org_urn}?edgeType=COMPANY_FOLLOWED_BY_MEMBER]. *)
+let parse_organization_follower_count body : (int, string) Stdlib.result =
+  match Yojson.Basic.from_string body with
+  | exception Yojson.Json_error message ->
+      Stdlib.Error ("organization follower count response is not JSON: " ^ message)
+  | `Assoc fields -> (
+      match json_int_field fields "firstDegreeSize" with
+      | Some count -> Stdlib.Ok (max 0 count)
+      | None -> Stdlib.Error "organization follower count response has no firstDegreeSize")
+  | `Null | `Bool _ | `Int _ | `Float _ | `String _ | `List _ ->
+      Stdlib.Error "organization follower count response is not an object"
+
+(** One post returned by [GET /rest/posts?q=author&author=urn:li:organization:...]. *)
+type organization_post = {
+  org_post_urn : string;
+  org_post_author : string;
+  org_post_commentary : string option;
+  org_post_published_at_ms : int option;
+  org_post_created_at_ms : int option;
+  org_post_lifecycle_state : string option;
+  org_post_visibility : string option;
+  org_post_media_type : string option;
+}
+
+type organization_posts_page = {
+  org_posts : organization_post list;
+  org_posts_next_start : int option;
+  org_posts_total : int option;
+}
+
+let organization_posts_max_page_size = 100
+
+let media_type_of_post_content fields =
+  match json_object_field fields "content" with
+  | None -> None
+  | Some content -> (
+      match json_object_field content "multiImage" with
+      | Some _ -> Some "carousel"
+      | None -> (
+          match json_object_field content "media" with
+          | Some media -> (
+              match json_string_field media "id" with
+              | Some id when String.starts_with ~prefix:"urn:li:video:" id -> Some "video"
+              | Some id when String.starts_with ~prefix:"urn:li:document:" id -> Some "document"
+              | Some _ -> Some "image"
+              | None -> None)
+          | None -> (
+              match json_object_field content "article" with
+              | Some _ -> Some "article"
+              | None -> (
+                  match json_object_field content "poll" with
+                  | Some _ -> Some "poll"
+                  | None -> None))))
+
+let parse_organization_posts_page ~start ~count body :
+    (organization_posts_page, string) Stdlib.result =
+  match Yojson.Basic.from_string body with
+  | exception Yojson.Json_error message ->
+      Stdlib.Error ("organization posts response is not JSON: " ^ message)
+  | `Assoc fields -> (
+      let post_of = function
+        | `Assoc item -> (
+            match json_string_field item "id", json_string_field item "author" with
+            | Some org_post_urn, Some org_post_author ->
+                Some
+                  {
+                    org_post_urn;
+                    org_post_author;
+                    org_post_commentary = json_string_field item "commentary";
+                    org_post_published_at_ms = json_int_field item "publishedAt";
+                    org_post_created_at_ms = json_int_field item "createdAt";
+                    org_post_lifecycle_state = json_string_field item "lifecycleState";
+                    org_post_visibility = json_string_field item "visibility";
+                    org_post_media_type = media_type_of_post_content item;
+                  }
+            | (Some _ | None), (Some _ | None) -> None)
+        | `Null | `Bool _ | `Int _ | `Float _ | `String _ | `List _ -> None
+      in
+      match List.assoc_opt "elements" fields with
+      | Some (`List items) ->
+          let org_posts = List.filter_map post_of items in
+          let paging = json_object_field fields "paging" in
+          let org_posts_total = Option.bind paging (fun p -> json_int_field p "total") in
+          let returned_count = List.length items in
+          let has_next_link =
+            match Option.bind paging (fun p -> List.assoc_opt "links" p) with
+            | Some (`List links) ->
+                List.exists
+                  (function
+                    | `Assoc link -> json_string_field link "rel" = Some "next"
+                    | `Null | `Bool _ | `Int _ | `Float _ | `String _ | `List _ -> false)
+                  links
+            | Some (`Null | `Bool _ | `Int _ | `Float _ | `String _ | `Assoc _) | None -> false
+          in
+          let next_offset = start + returned_count in
+          let org_posts_next_start =
+            if returned_count = 0 then None
+            else if has_next_link then Some next_offset
+            else
+              match org_posts_total with
+              | Some total -> if next_offset < total then Some next_offset else None
+              | None -> if returned_count >= count then Some next_offset else None
+          in
+          Stdlib.Ok { org_posts; org_posts_next_start; org_posts_total }
+      | Some (`Null | `Bool _ | `Int _ | `Float _ | `String _ | `Assoc _) | None ->
+          Stdlib.Error "organization posts response has no elements list")
+  | `Null | `Bool _ | `Int _ | `Float _ | `String _ | `List _ ->
+      Stdlib.Error "organization posts response is not an object"
+
 (** {1 Media kinds}
 
     LinkedIn uploads images, videos and documents through three different
@@ -4180,6 +4289,35 @@ module Make_coordinated_with_options (Config : COORDINATED_CONFIG) (Options : OP
                                                    member_comments;
                                                    member_reshares;
                                                  }))))))
+
+  (** Total follower count of a LinkedIn organization Page
+      ([GET /rest/networkSizes/{org_urn}?edgeType=COMPANY_FOLLOWED_BY_MEMBER],
+      [rw_organization_admin]). *)
+  let get_organization_follower_count ~access_token ~organization_urn on_result =
+    match check_urn ~field_name:"organization" organization_urn with
+    | Some error -> on_result error
+    | None ->
+        get_parsed ~access_token ~required_scopes:[ "rw_organization_admin" ]
+          ~what:"organization follower count" ~parse:parse_organization_follower_count
+          (Printf.sprintf "%s/networkSizes/%s?edgeType=COMPANY_FOLLOWED_BY_MEMBER"
+             linkedin_rest_base (encode_urn_component organization_urn))
+          on_result
+
+  (** One page of posts authored by a LinkedIn organization Page
+      ([GET /rest/posts?q=author&author={org_urn}&count=...&start=...],
+      [r_organization_social]). *)
+  let get_organization_posts_page ~access_token ~organization_urn ?(start = 0)
+      ?(count = 50) on_result =
+    match check_urn ~field_name:"organization" organization_urn with
+    | Some error -> on_result error
+    | None ->
+        let start = normalize_start start in
+        let count = normalize_count ~max_count:organization_posts_max_page_size count in
+        get_parsed ~access_token ~required_scopes:[ "r_organization_social" ]
+          ~what:"organization posts" ~parse:(parse_organization_posts_page ~start ~count)
+          (Printf.sprintf "%s/posts?q=author&author=%s&count=%d&start=%d" linkedin_rest_base
+             (encode_urn_component organization_urn) count start)
+          on_result
 
   (** {1 Post Deletion} *)
 

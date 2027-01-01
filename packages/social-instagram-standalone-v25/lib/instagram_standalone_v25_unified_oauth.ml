@@ -3,7 +3,8 @@ module Api = Instagram_standalone_v25_api
 let api = Api.Unified_login
 let dialog_url = Printf.sprintf "https://www.facebook.com/%s/dialog/oauth" Api.api_version
 
-let authorize_url ~client_id ~config_id ~redirect_uri ~state ?(force_login = false) () =
+let authorize_url ~client_id ~config_id ~redirect_uri ~state ?(force_login = false)
+    ?(rerequest = false) () =
   let params =
     [ ("client_id", [ client_id ]);
       ("config_id", [ config_id ]);
@@ -11,7 +12,8 @@ let authorize_url ~client_id ~config_id ~redirect_uri ~state ?(force_login = fal
       ("state", [ state ]);
       ("response_type", [ "code" ]);
       ("override_default_response_type", [ "true" ]) ]
-    @ if force_login then [ ("prompt", [ "login" ]) ] else []
+    @ (if force_login then [ ("prompt", [ "login" ]) ] else [])
+    @ (if rerequest then [ ("auth_type", [ "rerequest" ]) ] else [])
   in
   dialog_url ^ "?" ^ Uri.encoded_of_query params
 

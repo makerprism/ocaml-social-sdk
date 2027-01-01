@@ -7270,6 +7270,52 @@ let test_member_analytics_and_basic_profile () =
     | _ -> failwith "expected Validation_error for activity URN");
   print_endline "✓ Member basic profile, followers count, and post analytics"
 
+let test_organization_followers_and_posts_page () =
+  (* Organization follower count via /rest/networkSizes *)
+  Mock_config.reset ();
+  Mock_http.set_response
+    { status = 200; body = {|{"firstDegreeSize":4821}|}; headers = [] };
+  LinkedIn.get_organization_follower_count ~access_token:"tok"
+    ~organization_urn:"urn:li:organization:2414183"
+    (handle_result
+       (fun count ->
+         assert (count = 4821);
+         match !Mock_http.requests with
+         | [ ("GET", url, headers, _) ] ->
+             assert (url = "https://api.linkedin.com/rest/networkSizes/urn%3Ali%3Aorganization%3A2414183?edgeType=COMPANY_FOLLOWED_BY_MEMBER");
+             assert (find_header headers "LinkedIn-Version" <> None)
+         | _ -> failwith "expected one GET networkSizes")
+       (fun err -> failwith err));
+
+  (* Organization posts page via /rest/posts?q=author *)
+  Mock_config.reset ();
+  Mock_http.set_response
+    { status = 200;
+      body = {|{"elements":[{"id":"urn:li:share:101","author":"urn:li:organization:2414183","commentary":"Launch day","publishedAt":1700000000000,"createdAt":1700000000000,"lifecycleState":"PUBLISHED","visibility":"PUBLIC","content":{"media":{"id":"urn:li:video:99"}}},{"id":"urn:li:ugcPost:102","author":"urn:li:organization:2414183","commentary":"Carousel","publishedAt":1699900000000,"lifecycleState":"PUBLISHED","content":{"multiImage":{"images":[]}}}],"paging":{"count":2,"start":0,"total":5,"links":[{"rel":"next","href":"/rest/posts?start=2&count=2"}]}}|};
+      headers = [] };
+  LinkedIn.get_organization_posts_page ~access_token:"tok"
+    ~organization_urn:"urn:li:organization:2414183" ~start:0 ~count:2
+    (handle_result
+       (fun page ->
+         assert (List.length page.org_posts = 2);
+         assert (page.org_posts_next_start = Some 2);
+         assert (page.org_posts_total = Some 5);
+         (match page.org_posts with
+          | [ first; second ] ->
+              assert (first.org_post_urn = "urn:li:share:101");
+              assert (first.org_post_commentary = Some "Launch day");
+              assert (first.org_post_media_type = Some "video");
+              assert (second.org_post_urn = "urn:li:ugcPost:102");
+              assert (second.org_post_media_type = Some "carousel")
+          | _ -> failwith "expected two org posts");
+         match !Mock_http.requests with
+         | [ ("GET", url, headers, _) ] ->
+             assert (url = "https://api.linkedin.com/rest/posts?q=author&author=urn%3Ali%3Aorganization%3A2414183&count=2&start=0");
+             assert (find_header headers "LinkedIn-Version" <> None)
+         | _ -> failwith "expected one GET posts")
+       (fun err -> failwith err));
+  print_endline "✓ Organization follower count and posts page"
+
 let () =
   print_endline "\n--- Page Community Management Tests ---";
   test_parse_social_comments_page ();
@@ -7278,4 +7324,5 @@ let () =
   test_member_profile_and_image ();
   test_social_metadata ();
   test_share_statistics ();
-  test_member_analytics_and_basic_profile ()
+  test_member_analytics_and_basic_profile ();
+  test_organization_followers_and_posts_page ()

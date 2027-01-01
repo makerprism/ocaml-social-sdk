@@ -17,10 +17,11 @@ val dialog_url : string
     configurations require
     ({{:https://developers.facebook.com/documentation/facebook-login/facebook-login-for-business}Facebook
     Login for Business}). [force_login] adds [prompt=login], so a browser
-    signed in to Facebook still offers the Instagram login. *)
+    signed in to Facebook still offers the Instagram login. [rerequest] adds
+    [auth_type=rerequest] to re-prompt for previously omitted permissions. *)
 val authorize_url :
   client_id:string -> config_id:string -> redirect_uri:string -> state:string ->
-  ?force_login:bool -> unit -> string
+  ?force_login:bool -> ?rerequest:bool -> unit -> string
 
 (** An Instagram professional account the client shared. *)
 type assigned_account = {
