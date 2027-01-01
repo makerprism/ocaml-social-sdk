@@ -471,6 +471,33 @@ let test_parse_creator_info_missing_privacy_defaults_self_only () =
        print_endline "PASSED"
   | Error err -> failwith ("Unexpected parse error: " ^ err)
 
+let test_parse_creator_info_explicit_empty_privacy_preserved () =
+  print_string "Test: parse_creator_info explicit empty privacy_level_options preserved... ";
+  let json = Yojson.Basic.from_string
+    {|{"data":{"creator_username":"capped_user","privacy_level_options":[]}}|}
+  in
+  match Social_tiktok_v1.parse_creator_info json with
+  | Ok info ->
+      assert (info.privacy_level_options = []);
+      print_endline "PASSED"
+  | Error err -> failwith ("Unexpected parse error: " ^ err)
+
+let test_get_creator_info_200_error_code_rejected () =
+  print_string "Test: get_creator_info HTTP 200 with non-ok error.code fails... ";
+  Mock_http.reset ();
+  Mock_http.set_custom_post_handler (fun url _ _ ->
+    if String.ends_with ~suffix:"creator_info/query/" url then
+      { Social_core.status = 200; headers = [];
+        body = {|{"data":{},"error":{"code":"spam_risk_too_many_posts","message":"Daily post cap reached","log_id":"log-1"}}|} }
+    else
+      { Social_core.status = 404; headers = []; body = "" });
+  TikTok.get_creator_info ~account_id:"test_account"
+    (function
+      | Error err ->
+          assert (String.length (Error_types.error_to_string err) > 0);
+          print_endline "PASSED"
+      | Ok _ -> failwith "Expected HTTP 200 spam_risk_too_many_posts to fail")
+
 let test_parse_account_stats_response () =
   print_string "Test: parse_account_stats_response... ";
   let json = Yojson.Basic.from_string
@@ -3607,6 +3634,8 @@ let () =
   print_endline "\n--- Video Size Limit Fix ---";
   test_max_video_size_is_4gb ();
   test_validate_video_accepts_large_file_under_4gb ();
+  test_parse_creator_info_explicit_empty_privacy_preserved ();
+  test_get_creator_info_200_error_code_rejected ();
 
   print_endline "\n=== All tests passed! ==="
 

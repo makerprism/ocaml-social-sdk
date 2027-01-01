@@ -1112,13 +1112,14 @@ let parse_creator_info json =
     in
     let parse_privacy_levels field =
       try
-        let arr = data |> member field in
-        let parsed =
-          arr
-          |> to_list
-          |> List.filter_map (fun p -> privacy_level_of_string_opt (to_string p))
-        in
-        if parsed = [] then [SelfOnly] else parsed
+        match data |> member field with
+        | `List [] -> []
+        | `List items ->
+            let parsed =
+              List.filter_map (fun p -> privacy_level_of_string_opt (to_string p)) items
+            in
+            if parsed = [] then [SelfOnly] else parsed
+        | _ -> [SelfOnly]
       with _ -> [SelfOnly]
     in
     Ok {
@@ -1677,9 +1678,22 @@ module Make_coordinated (Config : COORDINATED_CONFIG) = struct
           (fun response ->
             if response.status >= 200 && response.status < 300 then
               (try
-                 match parse_creator_info (Yojson.Basic.from_string response.body) with
-                 | Ok info -> on_result (Ok info)
-                 | Error e -> on_result (Error (Error_types.Internal_error e))
+                 let json = Yojson.Basic.from_string response.body in
+                 let open Yojson.Basic.Util in
+                 let error_code =
+                   try
+                     match json |> member "error" |> member "code" with
+                     | `String s when s <> "" && s <> "ok" -> Some s
+                     | _ -> None
+                   with _ -> None
+                 in
+                 match error_code with
+                 | Some _ ->
+                     on_result (Error (parse_api_error ~status_code:response.status ~response_body:response.body ~response_headers:response.headers ~required_scopes:["user.info.basic"] ()))
+                 | None ->
+                     (match parse_creator_info json with
+                      | Ok info -> on_result (Ok info)
+                      | Error e -> on_result (Error (Error_types.Internal_error e)))
                with e ->
                  on_result (Error (Error_types.Internal_error (Printf.sprintf "Failed to parse creator info response: %s" (Printexc.to_string e)))))
             else
@@ -1909,7 +1923,7 @@ module Make_coordinated (Config : COORDINATED_CONFIG) = struct
             else
               let diag = Printf.sprintf " [video_size=%d chunk_size=%d chunks=%d]"
                 video_size resolved_chunk_size resolved_total_chunk_count in
-              on_result (Error (parse_api_error ~status_code:response.status ~response_body:response.body ~response_headers:response.headers ~required_scopes:["video.publish"] ~diagnostic:diag ())))
+              on_result (Error (parse_api_error ~status_code:response.status ~response_body:response.body ~response_headers:response.headers ~required_scopes:["video.upload"] ~diagnostic:diag ())))
           (fun err -> on_result (Error (Error_types.Internal_error err))))
       (fun err -> on_result (Error err))
 
