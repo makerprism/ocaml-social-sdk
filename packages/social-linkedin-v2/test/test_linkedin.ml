@@ -5604,6 +5604,88 @@ let test_video_processing_failed () =
       | Error_types.Success _ | Error_types.Partial_success _ ->
           failwith "Expected PROCESSING_FAILED to fail the post")
 
+(** A 403 on [GET /rest/videos/{urn}] (e.g. personal [w_member_social] token
+    without asset-read access) waits one interval and posts rather than
+    stalling for all 60 poll checks. *)
+let test_video_status_403_does_not_stall () =
+  Mock_config.reset ();
+  recorded_sleeps := [];
+  set_valid_linkedin_credentials ();
+  Mock_http.set_responses (video_responses_until_finalize () @ [
+    { status = 403; headers = []; body = {|{"status":403,"message":"Not enough permissions to access: videos.GET"}|} };
+    created_post_response;
+  ]);
+  LinkedIn_with_sleep.post_single ~account_id:"test_account" ~text:"Personal video"
+    ~media_urls:[ "https://cdn.example.com/upload/123" ]
+    ~author_urn:"urn:li:person:member123"
+    (handle_outcome
+      (fun post_id ->
+        assert (post_id = "urn:li:share:video789");
+        let requests = List.rev !Mock_http.requests in
+        assert_request_sequence requests ~expected:[
+          "GET https://cdn.example.com/upload/123";
+          "POST https://api.linkedin.com/rest/videos?action=initializeUpload";
+          "PUT " ^ part_url 0;
+          "POST https://api.linkedin.com/rest/videos?action=finalizeUpload";
+          "GET " ^ status_url;
+          "POST https://api.linkedin.com/rest/posts";
+        ];
+        assert (!recorded_sleeps = [ LinkedIn_with_sleep.video_status_poll_interval_seconds ]);
+        print_endline "✓ Video status 403 sleeps once and proceeds instead of stalling 5 minutes")
+      (fun err -> failwith ("Video 403 test failed: " ^ err)))
+
+(** LinkedIn rejects combining a video with images or posting multiple videos. *)
+let test_video_rejects_mixed_or_multiple_videos () =
+  Mock_config.reset ();
+  set_valid_linkedin_credentials ();
+  LinkedIn.post_single ~account_id:"test_account" ~text:"Mixed media"
+    ~media_urls:[ "https://cdn.example.com/a.jpg"; "https://cdn.example.com/b.mp4" ]
+    ~media_info:[ Some Social_media_info.image; Some Social_media_info.video ]
+    ~author_urn:"urn:li:person:member123"
+    (function
+      | Error_types.Failure (Error_types.Validation_error [ Error_types.Option_conflict _ ]) ->
+          assert (!Mock_http.requests = []);
+          print_endline "✓ Mixed image+video rejected before upload"
+      | other ->
+          failwith ("Expected Option_conflict, got: " ^
+            (match other with Error_types.Failure e -> Error_types.error_to_string e | _ -> "success")));
+  Mock_config.reset ();
+  set_valid_linkedin_credentials ();
+  LinkedIn.post_single ~account_id:"test_account" ~text:"Two videos"
+    ~media_urls:[ "https://cdn.example.com/a.mp4"; "https://cdn.example.com/b.mp4" ]
+    ~media_info:[ Some Social_media_info.video; Some Social_media_info.video ]
+    ~author_urn:"urn:li:person:member123"
+    (function
+      | Error_types.Failure (Error_types.Validation_error [ Error_types.Too_many_media { count = 2; max = 1 } ]) ->
+          assert (!Mock_http.requests = []);
+          print_endline "✓ Multiple videos rejected before upload"
+      | other ->
+          failwith ("Expected Too_many_media, got: " ^
+            (match other with Error_types.Failure e -> Error_types.error_to_string e | _ -> "success")))
+
+(** Optional [title] populates [content.media.title] on a video post when alt text is omitted. *)
+let test_video_title_fallback () =
+  Mock_config.reset ();
+  set_valid_linkedin_credentials ();
+  Mock_http.set_responses (video_responses_until_finalize () @ [
+    created_post_response;
+  ]);
+  LinkedIn.post_single ~account_id:"test_account" ~text:"Demo clip"
+    ~media_urls:[ "https://cdn.example.com/upload/123" ]
+    ~author_urn:"urn:li:person:member123"
+    ~title:"Release walkthrough"
+    (handle_outcome
+      (fun post_id ->
+        assert (post_id = "urn:li:share:video789");
+        let post_req =
+          List.find (fun (m, u, _, _) -> m = "POST" && string_contains u "/rest/posts")
+            !Mock_http.requests
+        in
+        let _, _, _, body = post_req in
+        assert (string_contains body {|"title":"Release walkthrough"|});
+        print_endline "✓ Video post uses ?title fallback when alt_text is omitted")
+      (fun err -> failwith ("Video title fallback test failed: " ^ err)))
+
 (** A part PUT without an ETag cannot be finalized. *)
 let test_video_part_without_etag_fails () =
   Mock_config.reset ();
@@ -6722,6 +6804,9 @@ let () =
   test_post_with_video_multi_part_organization ();
   test_video_waits_until_available ();
   test_video_processing_failed ();
+  test_video_status_403_does_not_stall ();
+  test_video_rejects_mixed_or_multiple_videos ();
+  test_video_title_fallback ();
   test_video_part_without_etag_fails ();
   test_presigned_image_uses_images_api ();
   test_media_kind_resolution ();

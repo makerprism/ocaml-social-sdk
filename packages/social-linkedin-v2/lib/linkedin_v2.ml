@@ -2458,7 +2458,8 @@ module Make_coordinated_with_options (Config : COORDINATED_CONFIG) (Options : OP
                (redact_sensitive_payload response.body)))
       on_error
 
-  let get_asset_status ~access_token ~collection ~asset_urn ~what on_success on_error =
+  let get_asset_status_raw ~access_token ~collection ~asset_urn ~what
+      on_success on_unauthorized on_error =
     let url =
       Printf.sprintf "%s/%s/%s" linkedin_rest_base collection (encode_urn_path_segment asset_urn)
     in
@@ -2476,10 +2477,19 @@ module Make_coordinated_with_options (Config : COORDINATED_CONFIG) (Options : OP
           | Ok status -> on_success status
           | Error msg -> on_error msg
         else
-          on_error
-            (Printf.sprintf "Failed to read %s status (%d): %s" what response.status
-               (redact_sensitive_payload response.body)))
+          let msg =
+            Printf.sprintf "Failed to read %s status (%d): %s" what response.status
+              (redact_sensitive_payload response.body)
+          in
+          if response.status = 401 || response.status = 403 then
+            on_unauthorized msg
+          else
+            on_error msg)
       on_error
+
+  let get_asset_status ~access_token ~collection ~asset_urn ~what on_success on_error =
+    get_asset_status_raw ~access_token ~collection ~asset_urn ~what
+      on_success on_error on_error
 
   (** [GET /rest/videos/{urn}]: the video's processing status. *)
   let get_video_status ~access_token ~video_urn on_success on_error =
@@ -2488,15 +2498,18 @@ module Make_coordinated_with_options (Config : COORDINATED_CONFIG) (Options : OP
 
   (** With {!OPTIONS.sleep}, wait until the video is [AVAILABLE], checking
       every {!video_status_poll_interval_seconds}. [PROCESSING_FAILED] is an
-      error. After {!video_status_max_polls} checks (or without a timer) it
-      continues anyway and lets the Posts API decide. A failed status read
-      only costs one check. *)
+      error. A 401/403 status read (e.g. a personal [w_member_social] token
+      without read access to [/rest/videos/{urn}]) waits one interval and lets
+      the Posts API proceed rather than stalling for all {!video_status_max_polls}
+      checks. After {!video_status_max_polls} checks (or without a timer) it
+      continues anyway and lets the Posts API decide. *)
   let wait_for_video_available ~access_token ~video_urn on_ready on_error =
     match Options.sleep with
     | None -> on_ready ()
     | Some sleep ->
         let rec check polls_left =
-          get_video_status ~access_token ~video_urn
+          get_asset_status_raw ~access_token ~collection:"videos"
+            ~asset_urn:video_urn ~what:"video"
             (function
               | Video_available -> on_ready ()
               | Video_processing_failed reason ->
@@ -2505,6 +2518,8 @@ module Make_coordinated_with_options (Config : COORDINATED_CONFIG) (Options : OP
                        (match reason with Some r -> ": " ^ r | None -> ""))
               | Video_waiting_upload | Video_processing | Video_status_other _ ->
                   wait_and_check polls_left)
+            (fun _unauthorized ->
+              sleep ~seconds:video_status_poll_interval_seconds on_ready on_error)
             (fun _status_error -> wait_and_check polls_left)
         and wait_and_check polls_left =
           if polls_left <= 1 then on_ready ()
@@ -2721,11 +2736,43 @@ module Make_coordinated_with_options (Config : COORDINATED_CONFIG) (Options : OP
              Default: false
       @param on_result Callback receiving the outcome with post ID
   *)
+  let validate_media_kind_combination kinds =
+    let video_count =
+      List.fold_left (fun n k -> if k = "video" then n + 1 else n) 0 kinds
+    in
+    let total = List.length kinds in
+    if video_count > 1 then
+      Stdlib.Error [ Error_types.Too_many_media { count = video_count; max = 1 } ]
+    else if video_count = 1 && total > 1 then
+      Stdlib.Error
+        [
+          Error_types.Option_conflict
+            "LinkedIn does not support combining a video with images or documents in the same post";
+        ]
+    else Stdlib.Ok ()
+
   let post_single ~account_id ~text ~media_urls ?author_urn ?(alt_texts=[]) ?(media_kinds=[]) ?(media_info=[]) ?title ?(link_preview=true) ?(validate_media_before_upload=false) on_result =
     (* Validate before making any API calls *)
     match declared_media_kinds ~media_urls ~media_kinds ~media_info with
     | Stdlib.Error error -> on_result (Error_types.Failure (Error_types.Validation_error [ error ]))
     | Stdlib.Ok declared_kinds ->
+    let known_kinds =
+      List.filter_map (Option.map string_of_media_kind) declared_kinds
+    in
+    let declared_mix_validation =
+      let video_count =
+        List.fold_left (fun n k -> if k = "video" then n + 1 else n) 0 known_kinds
+      in
+      if video_count > 1 then
+        Stdlib.Error [ Error_types.Too_many_media { count = video_count; max = 1 } ]
+      else if video_count = 1 && List.length media_urls > 1 then
+        Stdlib.Error
+          [
+            Error_types.Option_conflict
+              "LinkedIn does not support combining a video with images or documents in the same post";
+          ]
+      else Stdlib.Ok ()
+    in
     let media_count = List.length media_urls in
     let author_validation =
       match author_urn with
@@ -2735,12 +2782,14 @@ module Make_coordinated_with_options (Config : COORDINATED_CONFIG) (Options : OP
           | Some err -> Error err
           | None -> Ok (Some explicit_author))
     in
-    match validate_post ~text ~media_count (), author_validation with
-    | Error errs, _ ->
+    match validate_post ~text ~media_count (), declared_mix_validation, author_validation with
+    | Error errs, _, _ ->
         on_result (Error_types.Failure (Error_types.Validation_error errs))
-    | _, Error err ->
+    | _, Stdlib.Error errs, _ ->
+        on_result (Error_types.Failure (Error_types.Validation_error errs))
+    | _, _, Error err ->
         on_result (Error_types.Failure (Error_types.Internal_error err))
-    | Ok (), Ok validated_author_urn ->
+    | Ok (), Stdlib.Ok (), Ok validated_author_urn ->
         ensure_valid_token ~account_id
           (fun access_token ->
             let resolve_author_urn on_success_author on_error_author =
@@ -2778,6 +2827,13 @@ module Make_coordinated_with_options (Config : COORDINATED_CONFIG) (Options : OP
 
                 upload_all_media urls_with_alt []
                   (fun uploaded_media ->
+                    match
+                      validate_media_kind_combination
+                        (List.map (fun m -> m.media_type) uploaded_media)
+                    with
+                    | Stdlib.Error errs ->
+                        on_result (Error_types.Failure (Error_types.Validation_error errs))
+                    | Stdlib.Ok () ->
                     (* Extract URL from text for link preview, unless the caller
                        opted out of the article card. *)
                     let text_url =
@@ -2817,9 +2873,19 @@ module Make_coordinated_with_options (Config : COORDINATED_CONFIG) (Options : OP
                           let first = List.hd uploaded_media in
                           if first.media_type = "video" then
                             let media = first in
-                            let title_field = match media.alt_text with
-                              | Some alt when String.length alt > 0 -> [("title", `String alt)]
-                              | _ -> []
+                            let video_title =
+                              match media.alt_text with
+                              | Some alt when String.length (String.trim alt) > 0 ->
+                                  Some (String.trim alt)
+                              | _ ->
+                                  (match title with
+                                   | Some t when String.length (String.trim t) > 0 ->
+                                       Some (String.trim t)
+                                   | _ -> None)
+                            in
+                            let title_field = match video_title with
+                              | Some t -> [("title", `String t)]
+                              | None -> []
                             in
                             [("content", `Assoc [
                               ("media", `Assoc ([
